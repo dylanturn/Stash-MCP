@@ -694,7 +694,7 @@ def test_network_operations_use_git_url_scoping_and_never_persist_tokens(tmp_pat
             return real_run(args, **kwargs)
         observed.append(op)
         prefix = args[:args.index(op)]
-        for url in (origin, other, "https://other.example/team/content.git"):
+        for url in (origin, other, origin + "/nested.git", "https://other.example/team/content.git"):
             fill = real_run(
                 [*prefix, "credential", "fill"],
                 input=f"url={url}\n\n", **kwargs,

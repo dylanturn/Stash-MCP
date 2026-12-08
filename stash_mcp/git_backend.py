@@ -8,7 +8,7 @@ import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -240,7 +240,9 @@ def _parse_author_string(author: str) -> tuple[str, str]:
 _LEGACY_HELPER = "stash-credential-helper.sh"
 _TOKEN_ENV = "STASH_GIT_OPERATION_TOKEN"
 _TOKEN_HELPER = (
-    '!f() { if test "$1" = get; then '
+    '!f() { test "$1" = get || return 0; repo=; '
+    'while IFS= read -r field; do case "$field" in path=*) repo=${field#path=};; esac; done; '
+    'if test "${repo%/}" = "$STASH_GIT_OPERATION_PATH"; then '
     'printf "%s\\n" "username=x-access-token" "password=$STASH_GIT_OPERATION_TOKEN"; '
     'fi; }; f'
 )
@@ -248,7 +250,9 @@ _TOKEN_HELPER = (
 
 def _git_env() -> dict[str, str]:
     env = os.environ.copy()
-    for key in ("STASH_GIT_SYNC_TOKEN", "STASH_GIT_CLONE_TOKEN", _TOKEN_ENV):
+    for key in (
+        "STASH_GIT_SYNC_TOKEN", "STASH_GIT_CLONE_TOKEN", _TOKEN_ENV, "STASH_GIT_OPERATION_PATH",
+    ):
         env.pop(key, None)
     return env
 
@@ -291,8 +295,14 @@ def _network_git(
             raise ValueError("Git tokens cannot contain line breaks or NUL.")
         # Reset inherited helpers for this URL so a user's credential store
         # cannot persist our token when Git calls 'store' after authentication.
-        key = f"credential.{url}.helper"
-        settings.extend(["-c", f"{key}=", "-c", f"{key}={_TOKEN_HELPER}"])
+        key = f"credential.{url}"
+        settings.extend([
+            "-c", f"{key}.helper=", "-c", f"{key}.useHttpPath=true",
+            "-c", f"{key}.helper={_TOKEN_HELPER}",
+        ])
+        # Git's URL-specific configuration also matches descendant paths.
+        # The helper compares the actual credential request to this repository.
+        env["STASH_GIT_OPERATION_PATH"] = unquote(urlsplit(url).path.strip("/"))
         env[_TOKEN_ENV] = token
     result = subprocess.run(
         ["git", *settings, *args], cwd=cwd, env=env, capture_output=True, text=True
@@ -388,7 +398,7 @@ class GitBackend:
                 result = subprocess.run(
                     ["git", "config", "--local", "--fixed-value", "--unset-all",
                      "credential.helper", path],
-                    cwd=content_dir, capture_output=True,
+                    cwd=content_dir, env=_git_env(), capture_output=True,
                 )
                 if result.returncode not in (0, 5):  # 5: value is absent
                     logger.warning("Could not remove the legacy Git helper configuration")
