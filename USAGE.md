@@ -522,7 +522,7 @@ ruff check --fix .
 docker build -t stash-mcp .
 
 # Run the container
-docker run -p 8000:8000 -v $(pwd)/content:/data/content stash-mcp
+docker run -p 127.0.0.1:8000:8000 -v $(pwd)/content:/data/content stash-mcp
 ```
 
 ## Troubleshooting

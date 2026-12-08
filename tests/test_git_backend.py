@@ -1,5 +1,7 @@
 """Tests for GitBackend."""
 
+import os
+import shlex
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -584,32 +586,179 @@ class TestGitBackendDiff:
 
 
 # ---------------------------------------------------------------------------
-# GitBackend._configure_credentials()
+# Network credentials and migration
 # ---------------------------------------------------------------------------
 
 
-class TestGitBackendConfigureCredentials:
-    def test_credential_helper_script_created(self):
-        with TemporaryDirectory() as tmpdir:
-            repo = Path(tmpdir)
-            _init_repo(repo)
-            GitBackend(repo, sync_token="my-test-token")
-            helper = repo / ".git" / "stash-credential-helper.sh"
-            assert helper.exists()
-            content = helper.read_text()
-            assert "my-test-token" in content
-            assert helper.stat().st_mode & 0o100  # executable bit set
+def _legacy_helper(repo, git_dir, token):
+    helper = git_dir / "stash-credential-helper.sh"
+    helper.write_text(
+        "#!/bin/sh\necho username=x-access-token\necho password=" + shlex.quote(token) + "\n"
+    )
+    helper.chmod(0o700)
+    subprocess.run(
+        ["git", "config", "--add", "credential.helper", str(helper)], cwd=repo, check=True,
+    )
+    return helper
 
-    def test_token_with_special_chars_is_shell_escaped(self):
-        with TemporaryDirectory() as tmpdir:
-            repo = Path(tmpdir)
-            _init_repo(repo)
-            token = "tok'en$with;special!chars"
-            GitBackend(repo, sync_token=token)
-            helper = repo / ".git" / "stash-credential-helper.sh"
-            content = helper.read_text()
-            # shlex.quote wraps the token in single quotes with escaping
-            assert "tok" in content  # token value is present (escaped form)
+
+def test_remove_only_managed_credentials_on_restart(tmp_path):
+    _init_repo(tmp_path)
+    subprocess.run(["git", "config", "credential.helper", "cache"], cwd=tmp_path, check=True)
+    helper = _legacy_helper(tmp_path, tmp_path / ".git", "old'test$value")
+    # The token need not still be configured to remove its old copy.
+    GitBackend(tmp_path)
+    GitBackend(tmp_path)
+    assert not helper.exists()
+    assert subprocess.check_output(
+        ["git", "config", "--local", "--get-all", "credential.helper"], cwd=tmp_path, text=True,
+    ).splitlines() == ["cache"]
+
+
+def test_migration_preserves_user_helper(tmp_path):
+    _init_repo(tmp_path)
+    helper = tmp_path / ".git" / "stash-credential-helper.sh"
+    helper.write_text("#!/bin/sh\nexit 0\n")
+    subprocess.run(["git", "config", "credential.helper", str(helper)], cwd=tmp_path, check=True)
+    backend = GitBackend(tmp_path)
+    assert not backend._disable_helpers
+    assert helper.exists()
+    assert subprocess.check_output(
+        ["git", "config", "credential.helper"], cwd=tmp_path, text=True,
+    ).strip() == str(helper)
+
+
+@pytest.mark.parametrize("kind", ["nested", "worktree", "read_only"])
+def test_unowned_or_readonly_legacy_helper_is_never_invoked(tmp_path, monkeypatch, kind):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    helper = _legacy_helper(repo, repo / ".git", "legacy-fake-token")
+    if kind == "nested":
+        content = repo / "docs"
+        content.mkdir()
+    elif kind == "worktree":
+        content = tmp_path / "worktree"
+        subprocess.run(
+            ["git", "worktree", "add", "--detach", str(content)], cwd=repo, check=True,
+            capture_output=True,
+        )
+    else:
+        content = repo
+        original = Path.unlink
+        def readonly_unlink(self, **kwargs):
+            if self == helper:
+                raise PermissionError("read-only volume")
+            return original(self, **kwargs)
+        monkeypatch.setattr(Path, "unlink", readonly_unlink)
+    backend = GitBackend(content)
+    assert helper.is_file()
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    monkeypatch.setenv("GIT_ASKPASS", "false")
+    real_run = subprocess.run
+    url = "https://git.example/team/content.git"
+
+    def probe(args, **kwargs):
+        if "push" in args:
+            prefix = args[:args.index("push")]
+            fill = real_run([*prefix, "credential", "fill"], input=f"url={url}\n\n", **kwargs)
+            assert fill.returncode != 0
+            assert "legacy-fake-token" not in fill.stdout
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    backend.push(url, "main")
+
+
+def test_network_operations_use_git_url_scoping_and_never_persist_tokens(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    origin = "https://git.example/team/content.git"
+    other = "https://git.example/team/other.git"
+    token = "test-only'\"$()&!"
+    real_run = subprocess.run
+    real_run(["git", "remote", "add", "origin", origin], cwd=repo, check=True)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    monkeypatch.setenv("GIT_ASKPASS", "false")
+    # An existing credential store must never receive the managed token.
+    store = tmp_path / "credentials"
+    real_run(["git", "config", "credential.helper", f"store --file={store}"], cwd=repo, check=True)
+    observed = []
+
+    def network_probe(args, **kwargs):
+        assert all(token not in arg for arg in args)
+        op = next((arg for arg in args if arg in ("clone", "pull", "push")), None)
+        if op is None:
+            return real_run(args, **kwargs)
+        observed.append(op)
+        prefix = args[:args.index(op)]
+        for url in (origin, other, "https://other.example/team/content.git"):
+            fill = real_run(
+                [*prefix, "credential", "fill"],
+                input=f"url={url}\n\n", **kwargs,
+            )
+            assert (f"password={token}" in fill.stdout) == (url == origin)
+        approve = real_run(
+            [*prefix, "credential", "approve"],
+            input=f"url={origin}\nusername=x-access-token\npassword={token}\n\n", **kwargs,
+        )
+        assert approve.returncode == 0
+        assert not store.exists()
+        return subprocess.CompletedProcess(args, 1, "", "authentication failure: " + token)
+
+    monkeypatch.setattr(subprocess, "run", network_probe)
+    backend = GitBackend(repo, sync_token=token)
+    with pytest.raises(RuntimeError, match="clone authentication") as err:
+        GitBackend.clone(origin, tmp_path / "cloned", token=token)
+    assert token not in str(err.value)
+    assert token not in backend.pull("origin", "main").message
+    with pytest.raises(RuntimeError, match="git push failed") as err:
+        backend.push("origin", "main")
+    assert token not in str(err.value)
+    assert observed == ["clone", "pull", "push"]
+    assert not (repo / ".git" / "stash-credential-helper.sh").exists()
+
+
+def test_fallback_token_is_not_sent_to_changed_remote(tmp_path, monkeypatch):
+    _init_repo(tmp_path)
+    origin = "https://git.example/initial/repo.git"
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://another.example/repo.git"],
+        cwd=tmp_path, check=True,
+    )
+    monkeypatch.setenv("STASH_GIT_CLONE_TOKEN", "fake-clone-only-token")
+    monkeypatch.setenv("STASH_GIT_SYNC_TOKEN", "unused-fake-token")
+    backend = GitBackend(tmp_path, sync_token="fake-clone-only-token", credential_url=origin)
+    real_run = subprocess.run
+    def run(args, **kwargs):
+        if "push" in args:
+            assert "STASH_GIT_OPERATION_TOKEN" not in kwargs["env"]
+            assert "STASH_GIT_CLONE_TOKEN" not in kwargs["env"]
+            assert "STASH_GIT_SYNC_TOKEN" not in kwargs["env"]
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return real_run(args, **kwargs)
+    monkeypatch.setattr(subprocess, "run", run)
+    backend.push("origin", "main")
+
+
+def test_reject_userinfo_without_logging_credentials(tmp_path, monkeypatch):
+    _init_repo(tmp_path)
+    url = "https://user:fake-private-value@git.example/repo.git"
+    subprocess.run(["git", "remote", "add", "origin", url], cwd=tmp_path, check=True)
+    backend = GitBackend(tmp_path, sync_token="separate-fake-token")
+    real_run = subprocess.run
+    def run(args, **kwargs):
+        assert all("fake-private-value" not in arg for arg in args)
+        return real_run(args, **kwargs)
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="clean HTTP") as err:
+        backend.push("origin", "main")
+    assert "fake-private-value" not in str(err.value)
+    with pytest.raises(RuntimeError, match="clean HTTP") as err:
+        GitBackend.clone(url, tmp_path / "clone")
+    assert "fake-private-value" not in str(err.value)
 
 
 # ---------------------------------------------------------------------------
@@ -697,19 +846,26 @@ class TestGitBackendClone:
             target = Path(tmpdir) / "cloned"
             with pytest.raises(RuntimeError, match="Git clone failed"):
                 GitBackend.clone(
-                    url="https://invalid.example.invalid/nonexistent.git",
+                    url=str(Path(tmpdir) / "missing.git"),
                     target_dir=target,
                     branch="main",
                 )
 
-    def test_clone_token_injected_then_removed_from_remote_url(self):
+    def test_proxy_error_does_not_request_new_credentials(self, tmp_path, monkeypatch):
+        def blocked_clone(args, **kwargs):
+            return subprocess.CompletedProcess(args, 128, "", "CONNECT tunnel failed, response 403")
+
+        monkeypatch.setattr(subprocess, "run", blocked_clone)
+        with pytest.raises(RuntimeError, match="network proxy") as err:
+            GitBackend.clone("https://git.example/repo.git", tmp_path / "cloned")
+        assert "TOKEN" not in str(err.value)
+
+    def test_clone_with_token_keeps_clean_remote_url(self):
         """After clone, origin remote URL must NOT contain the token."""
         with TemporaryDirectory() as tmpdir:
             bare = Path(tmpdir) / "origin.git"
             target = Path(tmpdir) / "cloned"
             _init_bare_repo(bare)
-            # Use a fake token — local file:// clone won't use it but the
-            # post-clone URL rewrite still happens.
             GitBackend.clone(
                 url=str(bare), target_dir=target, branch="main", token="secret-pat"
             )
@@ -718,19 +874,6 @@ class TestGitBackendClone:
             ).strip()
             assert "secret-pat" not in remote_url
             assert str(bare) in remote_url
-
-    def test_clone_with_token_sets_up_credential_helper(self):
-        with TemporaryDirectory() as tmpdir:
-            bare = Path(tmpdir) / "origin.git"
-            target = Path(tmpdir) / "cloned"
-            _init_bare_repo(bare)
-            GitBackend.clone(
-                url=str(bare), target_dir=target, branch="main", token="mytoken"
-            )
-            helper = target / ".git" / "stash-credential-helper.sh"
-            assert helper.exists()
-            assert "mytoken" in helper.read_text()
-
 
 # ---------------------------------------------------------------------------
 # _maybe_clone_repo() helper (tested via main.py import)

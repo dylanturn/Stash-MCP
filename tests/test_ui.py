@@ -87,6 +87,29 @@ class TestUIHome:
 class TestUIBrowse:
     """Tests for /ui/browse/ routes."""
 
+    @pytest.mark.parametrize("route", ["api/content", "ui/raw", "ui/browse", "ui/edit"])
+    def test_content_routes_exclude_git_metadata(self, tmp_path, route):
+        fs = FileSystem(tmp_path)
+        fs.write_file("guide.md", "Public guide")
+        admin = tmp_path / "project" / ".git"
+        admin.mkdir(parents=True)
+        metadata = admin / "note.md"
+        metadata.write_text("Internal fixture text", encoding="utf-8")
+        (tmp_path / "alias.md").symlink_to(metadata)
+        app = create_api(fs)
+        app.include_router(create_ui_router(fs))
+
+        with TestClient(app) as client:
+            normal = client.get(f"/{route}/guide.md")
+            assert normal.status_code == 200
+            assert "Public guide" in normal.text
+            for path in ["project/.git/note.md", "alias.md"]:
+                response = client.get(f"/{route}/{path}")
+                assert "Internal fixture text" not in response.text
+                assert response.status_code in (400, 403, 404) or (
+                    response.status_code == 200 and 'class="error-msg"' in response.text
+                )
+
     def test_browse_root_lists_files(self, ui_client):
         """GET /ui/browse/ shows root directory listing."""
         response = ui_client.get("/ui/browse/")

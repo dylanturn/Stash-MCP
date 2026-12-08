@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -68,7 +68,9 @@ class TreeNode(BaseModel):
     children: list["TreeNode"] | None = None
 
 
-def create_api(filesystem: FileSystem, lifespan=None, search_engine=None) -> FastAPI:
+def create_api(
+    filesystem: FileSystem, lifespan=None, search_engine=None, *, emit_event=emit
+) -> FastAPI:
     """Create FastAPI application.
 
     Args:
@@ -236,7 +238,15 @@ def create_api(filesystem: FileSystem, lifespan=None, search_engine=None) -> Fas
             logger.error(f"Error reading content: {e}")
             raise HTTPException(status_code=500, detail="Internal server error")
 
-    @app.post("/api/content/{path:path}", status_code=201)
+    async def require_writable_content() -> None:
+        if Config.READ_ONLY:
+            raise HTTPException(status_code=403, detail="This Stash-MCP instance is read-only.")
+
+    content_writes = APIRouter(
+        prefix="/api/content", dependencies=[Depends(require_writable_content)]
+    )
+
+    @content_writes.post("/{path:path}", status_code=201)
     async def create_content(path: str, data: ContentCreate):
         """Create a new content file. Returns 409 if file already exists."""
         try:
@@ -246,7 +256,7 @@ def create_api(filesystem: FileSystem, lifespan=None, search_engine=None) -> Fas
                     detail=f"File '{path}' already exists. Use PUT to update.",
                 )
             filesystem.write_file(path, data.content)
-            emit(CONTENT_CREATED, path)
+            emit_event(CONTENT_CREATED, path)
             return {"message": f"File '{path}' created successfully", "path": path}
         except HTTPException:
             raise
@@ -256,13 +266,13 @@ def create_api(filesystem: FileSystem, lifespan=None, search_engine=None) -> Fas
             logger.error(f"Error creating content: {e}")
             raise HTTPException(status_code=500, detail="Internal server error")
 
-    @app.put("/api/content/{path:path}")
+    @content_writes.put("/{path:path}")
     async def update_content(path: str, data: ContentCreate):
         """Update an existing content file (also allows creation)."""
         try:
             is_new = not filesystem.file_exists(path)
             filesystem.write_file(path, data.content)
-            emit(CONTENT_CREATED if is_new else CONTENT_UPDATED, path)
+            emit_event(CONTENT_CREATED if is_new else CONTENT_UPDATED, path)
             return {"message": f"File '{path}' saved successfully", "path": path}
         except InvalidPathError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -270,12 +280,12 @@ def create_api(filesystem: FileSystem, lifespan=None, search_engine=None) -> Fas
             logger.error(f"Error writing content: {e}")
             raise HTTPException(status_code=500, detail="Internal server error")
 
-    @app.delete("/api/content/{path:path}")
+    @content_writes.delete("/{path:path}")
     async def delete_content(path: str):
         """Delete content file."""
         try:
             filesystem.delete_file(path)
-            emit(CONTENT_DELETED, path)
+            emit_event(CONTENT_DELETED, path)
             return {"message": f"File '{path}' deleted successfully", "path": path}
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="File not found")
@@ -285,12 +295,12 @@ def create_api(filesystem: FileSystem, lifespan=None, search_engine=None) -> Fas
             logger.error(f"Error deleting content: {e}")
             raise HTTPException(status_code=500, detail="Internal server error")
 
-    @app.patch("/api/content/{path:path}")
+    @content_writes.patch("/{path:path}")
     async def move_content(path: str, data: ContentMove):
         """Move or rename a content file."""
         try:
             filesystem.move_file(path, data.destination)
-            emit(CONTENT_MOVED, data.destination, source_path=path)
+            emit_event(CONTENT_MOVED, data.destination, source_path=path)
             return {
                 "message": f"File moved from '{path}' to '{data.destination}'",
                 "source": path,
@@ -307,6 +317,8 @@ def create_api(filesystem: FileSystem, lifespan=None, search_engine=None) -> Fas
         except Exception as e:
             logger.error(f"Error moving content: {e}")
             raise HTTPException(status_code=500, detail="Internal server error")
+
+    app.include_router(content_writes)
 
     # --- Search endpoints (only when search engine is available) ---
 

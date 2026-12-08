@@ -1,5 +1,6 @@
 """Tests for semantic search module."""
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -434,6 +435,8 @@ class TestSearchEngine:
             content_dir=content_dir, index_dir=index_dir, embed_fn=mock_embed,
         )
         assert engine2.indexed_chunks > 0
+        assert not engine2.ready
+        await engine2.build_index(["test.md"])
         assert engine2.ready
 
     async def test_embed_query_uses_mock(self, engine):
@@ -1422,6 +1425,7 @@ class TestIndexFingerprint:
 
         engine2 = self._build(tmp_path, **{**base, **unchanged})
         assert engine2.store.count == before
+        assert await engine2.build_index(["a.md"]) == before
         assert engine2.ready
 
     async def test_status_still_reports_the_model_string(self, tmp_path):
@@ -1453,6 +1457,7 @@ class TestIndexFingerprint:
 
         engine2 = self._build(tmp_path, embedder_model="model-a")
         assert engine2.store.count == before
+        assert await engine2.build_index(["a.md"]) == before
         assert engine2.ready
 
 
@@ -1919,6 +1924,7 @@ class TestOnnxBackendWiring:
             embedder_model="model-a", embed_fn=mock_embed,
         )
         assert engine_again.store.count > 0
+        await engine_again.build_index(["test.md"])
         assert engine_again.ready
 
     async def test_query_uses_the_adapter_query_path(self, fake_fastembed, tmp_path):
@@ -2024,17 +2030,120 @@ class TestNormalizePath:
         """Test that leading and trailing slashes are both stripped."""
         assert _normalize_path("/docs/api.md/") == "docs/api.md"
 
-    def test_normalizes_backslashes(self):
-        """Test that backslashes are converted to forward slashes (Windows paths)."""
-        assert _normalize_path("docs\\api.md") == "docs/api.md"
-
-    def test_normalizes_backslashes_and_leading_slash(self):
-        """Test backslash normalization combined with leading slash removal."""
-        assert _normalize_path("\\docs\\api.md") == "docs/api.md"
+    def test_backslashes_follow_host_filesystem_semantics(self):
+        path = r"docs\api.md"
+        assert _normalize_path(path) == Path(path).as_posix()
 
     def test_empty_string(self):
         """Test that empty string stays empty."""
         assert _normalize_path("") == ""
+
+
+class TestSearchVisibility:
+    async def test_restart_reconciles_cached_rows_before_serving_them(self, tmp_path):
+        from stash_mcp.filesystem import FileSystem
+
+        content = tmp_path / "content"
+        index = tmp_path / "index"
+        fs = FileSystem(content)
+        for name in ("kept.md", "deleted.md", "excluded.txt", "changed.md"):
+            fs.write_file(name, "Search content in " + name)
+        first = SearchEngine(content, index, filesystem=fs, embed_fn=mock_embed)
+        await first.build_index(fs.list_all_files())
+        fs.delete_file("deleted.md")
+        fs.write_bytes("changed.md", b"binary\x00data")
+
+        filtered = FileSystem(content, include_patterns=["*.md"])
+        async def unexpected_embed(texts):
+            pytest.fail(f"Unchanged files should reuse the index: {texts!r}")
+
+        restarted = SearchEngine(content, index, filesystem=filtered, embed_fn=unexpected_embed)
+        assert await restarted.search("content") == []
+        assert await restarted.noise_floor() is None
+        await restarted.build_index(filtered.list_all_files())
+        assert set(restarted.meta.file_hashes) == {"kept.md"}
+        assert {m["file_path"] for m in restarted.store._metadata} == {"kept.md"}
+        assert restarted.ready
+
+    async def test_live_moves_and_updates_use_discovery_rules(self, tmp_path):
+        from stash_mcp.filesystem import FileSystem
+
+        fs = FileSystem(tmp_path / "content", include_patterns=["*.md"])
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        fs.write_file("note.md", "Authentication notes")
+        await engine.build_index(fs.list_all_files())
+        fs.move_file("note.md", "note.txt")
+        await engine.move_file_index("note.md", "note.txt")
+        assert await engine.index_file("note.txt", content="supplied text") == 0
+        fs.write_file(".hidden.md", "Hidden notes")
+        assert await engine.index_file(".hidden.md") == 0
+        assert engine.indexed_files == engine.indexed_chunks == 0
+        fs.move_file("note.txt", "public.md")
+        await engine.move_file_index("note.txt", "public.md")
+        assert [r.file_path for r in await engine.search("notes")] == ["public.md"]
+
+    async def test_cached_query_drops_removed_files_and_hidden_aliases(self, tmp_path):
+        from stash_mcp.filesystem import FileSystem
+
+        fs = FileSystem(tmp_path / "content")
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        for name in ("keep.md", "removed.md", "changed.md", "reclassified.md"):
+            fs.write_file(name, "Authentication documentation")
+        await engine.build_index(fs.list_all_files())
+        assert len(await engine.search("authentication")) == 4
+        fs.delete_file("removed.md")
+        fs.write_bytes("reclassified.md", b"changed to binary\xff")
+        fs.move_file("changed.md", ".hidden.md")
+        (fs.content_dir / "changed.md").symlink_to(".hidden.md")
+        results = await engine.search("authentication")
+        assert [r.file_path for r in results] == ["keep.md"]
+        assert set(engine.meta.file_hashes) == {"keep.md"}
+
+    @pytest.mark.skipif(Path(r"a\b").as_posix() == "a/b", reason="Literal POSIX filenames")
+    async def test_literal_backslash_does_not_select_a_different_file(self, tmp_path):
+        from stash_mcp.filesystem import FileSystem
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file(r"docs\note.md", "Literal filename")
+        fs.write_file("docs/note.md", "Nested filename")
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        await engine.build_index(fs.list_all_files())
+        assert {m["file_path"]: m["content"] for m in engine.store._metadata} == {
+            r"docs\note.md": "Literal filename", "docs/note.md": "Nested filename",
+        }
+        await engine.remove_file(r"docs\note.md")
+        assert set(engine.meta.file_hashes) == {"docs/note.md"}
+
+    async def test_mutations_queued_during_build_win_over_the_initial_snapshot(self, tmp_path):
+        from stash_mcp.filesystem import FileSystem
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file("note.md", "Initial content")
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def embed(texts):
+            entered.set()
+            await resume.wait()
+            return await mock_embed(texts)
+
+        engine = SearchEngine(fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=embed)
+        build = asyncio.create_task(engine.build_index(fs.list_all_files()))
+        await entered.wait()
+        fs.delete_file("note.md")
+        fs.write_file("created.md", "New content")
+        deletion = asyncio.create_task(engine.remove_file("note.md"))
+        creation = asyncio.create_task(engine.index_file("created.md"))
+        resume.set()
+        await asyncio.gather(build, deletion, creation)
+        assert set(engine.meta.file_hashes) == {"created.md"}
+        assert engine.indexed_chunks == 1
 
 
 # --- Search index integrity tests (delete/move) ---

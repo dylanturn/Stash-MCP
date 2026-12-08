@@ -2,13 +2,12 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from stash_mcp.api import create_api
-from stash_mcp.events import _listeners, add_listener
+from stash_mcp.config import Config
 from stash_mcp.filesystem import FileSystem
 
 
@@ -24,15 +23,6 @@ def test_client():
         app = create_api(fs)
         client = TestClient(app)
         yield client
-
-
-@pytest.fixture
-def event_listener():
-    """Register and return a mock event listener, cleaning up after test."""
-    listener = MagicMock()
-    add_listener(listener)
-    yield listener
-    _listeners.remove(listener)
 
 
 def test_root_endpoint(test_client):
@@ -90,6 +80,26 @@ def test_read_nonexistent_content(test_client):
     """Test reading a nonexistent file returns 404."""
     response = test_client.get("/api/content/nonexistent.md")
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("POST", "new.md", {"content": "new"}),
+        ("PUT", "test.md", {"content": "changed"}),
+        ("DELETE", "test.md", None),
+        ("PATCH", "test.md", {"destination": "new.md"}),
+    ],
+)
+def test_read_only_content_routes(method, path, body, monkeypatch, test_client, event_listener):
+    monkeypatch.setattr(Config, "READ_ONLY", True)
+
+    response = test_client.request(method, f"/api/content/{path}", json=body)
+
+    assert response.status_code == 403
+    assert test_client.get("/api/content/test.md").json()["content"] == "# Test Content"
+    assert test_client.get("/api/content/new.md").status_code == 404
+    event_listener.assert_not_called()
 
 
 def test_create_content(test_client):

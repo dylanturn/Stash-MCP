@@ -2312,6 +2312,8 @@ def create_ui_router(
     read_only: bool = False,
     git_backend=None,
     link_index: LinkIndex | None = None,
+    *,
+    emit_event=emit,
 ) -> APIRouter:
     """Create UI router with content browser & editor.
 
@@ -3022,7 +3024,7 @@ def create_ui_router(
         try:
             is_new = not filesystem.file_exists(path)
             filesystem.write_file(path, content)
-            emit(CONTENT_CREATED if is_new else CONTENT_UPDATED, path)
+            emit_event(CONTENT_CREATED if is_new else CONTENT_UPDATED, path)
         except Exception as exc:
             logger.error(f"UI save error: {exc}")
             # Fall back to edit page with error shown via redirect
@@ -3039,7 +3041,7 @@ def create_ui_router(
         destination = destination.strip("/")
         try:
             filesystem.move_file(path, destination)
-            emit(CONTENT_MOVED, destination, source_path=path)
+            emit_event(CONTENT_MOVED, destination, source_path=path)
         except Exception as exc:
             logger.error(f"UI move error: {exc}")
             return RedirectResponse(url=f"/ui/browse/{path}", status_code=303)
@@ -3057,7 +3059,7 @@ def create_ui_router(
             parent = ""
         try:
             filesystem.delete_file(path)
-            emit(CONTENT_DELETED, path)
+            emit_event(CONTENT_DELETED, path)
         except Exception as exc:
             logger.error(f"UI delete error: {exc}")
         return RedirectResponse(url=f"/ui/browse/{parent}", status_code=303)
