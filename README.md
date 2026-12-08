@@ -251,6 +251,10 @@ curl -X DELETE http://localhost:8000/api/content/docs/old.md    # delete
 
 Open `http://localhost:8000/ui` to browse the content tree, view rendered Markdown and OpenAPI specs, edit documents, and search content (semantic search when enabled, filename filtering otherwise). See [The UI](#the-ui) for screenshots.
 
+**Document previews.** Markdown supports headings, tables, code fences, links, images and collapsible details. Stash filters author-supplied HTML before displaying it. For a scripted prototype, open a self-contained HTML document. Its inline scripts can operate its own controls inside a sandboxed frame. HTML fragments embedded in Markdown keep their selected content, local styles and supported assets inside a separate frame. Preview scripts cannot call the Stash API or load remote dependencies.
+
+Fenced and standalone Mermaid diagrams support drag-to-pan, pinch, zoom and reset. Fenced Gantt charts are read-only. In a writable standalone Gantt chart, Shift-drag a task and choose **Save changes** to update its dates. A stale chart asks you to reload before saving over a newer revision.
+
 ## Configuration
 
 Core environment variables:
@@ -551,6 +555,7 @@ What is collected:
 | `STASH_CONTENT_ROOT` | `/data/content` | Content directory path |
 | `STASH_HOST` | `0.0.0.0` | Server host |
 | `STASH_PORT` | `8000` | Server port |
+| `STASH_ALLOWED_ORIGINS` | empty | Extra browser clients allowed to access Stash, as comma-separated exact origins such as `https://editor.example.org`. Same-origin UI and native MCP clients work by default. |
 | `STASH_LOG_LEVEL` | `info` | Logging level |
 | `STASH_READ_ONLY` | `false` | Disable all write tools |
 | `STASH_MAX_UPLOAD_BYTES` | `10485760` | Largest file (decoded bytes) `upload_content` accepts |

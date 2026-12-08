@@ -1,16 +1,17 @@
 """Content browser & editor UI with three-panel layout."""
 
 import asyncio
-import base64
 import csv
 import functools
+import hashlib
 import html
 import io
 import json as _json
 import logging
 import posixpath
 import re
-from datetime import UTC, datetime
+import secrets
+from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
@@ -18,7 +19,9 @@ import markdown as md
 import yaml as _yaml
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from pydantic import BaseModel, Field
 
+from .document_previews import clean_markdown, html_preview
 from .events import CONTENT_CREATED, CONTENT_DELETED, CONTENT_MOVED, CONTENT_UPDATED, emit
 from .filesystem import FileNotFoundError as FSFileNotFoundError
 from .filesystem import FileSystem, InvalidPathError
@@ -689,317 +692,6 @@ def _render_openapi_embed(raw: str, src: str, suffix: str, config: dict) -> str:
     return f'<div class="embedded-openapi">{center_html}</div>'
 
 
-# Matches `body`, `html`, or `:root` when they appear at the start of a CSS
-# selector (start of file, after `}`, or after `,`) and are followed by a token
-# that ends a selector or starts a compound (whitespace, `{`, `,`, `.`, `#`,
-# `:`, `[`, `>`, `~`, `+`). Captures the preceding boundary and any whitespace
-# so they can be re-emitted unchanged.
-_ROOT_SELECTOR_RE = re.compile(
-    r"(^|[\},])(\s*)(?:body|html|:root)(?=[\s\.\#\:\[\>\~\+\,\{]|$)"
-)
-
-# Matches a non-@-rule selector list that ends in `{`. The boundary captures
-# either start-of-file or the closing of the previous block, so we can prepend
-# `:scope ` to every selector inside an `@scope` block. The `[^@\}\{]+?`
-# excludes `@` so we don't try to rewrite `@media` / `@supports` / etc. preludes
-# — their inner rules are matched in subsequent iterations.
-_RULE_HEAD_RE = re.compile(r"(^|[\}\{])([^@\}\{]+?)\{", re.MULTILINE)
-
-# Matches the `@keyframes <name>` (or vendor-prefixed) start of a keyframes
-# at-rule. Keyframes step lists (`0% { ... }`, `from { ... }`, `to { ... }`)
-# are NOT selectors and must not be prefixed with `:scope` — doing so produces
-# invalid CSS and silently breaks animations. We extract the whole keyframes
-# block by tracking brace depth, then splice it back unchanged after scoping.
-_KEYFRAMES_START_RE = re.compile(
-    r"@(?:-webkit-|-moz-|-o-|-ms-)?keyframes\b", re.IGNORECASE,
-)
-
-
-def _extract_keyframes(css: str) -> tuple[str, dict[str, str]]:
-    """Replace each `@keyframes` block with a placeholder. Returns the
-    placeholder-substituted CSS and a mapping of placeholders to original
-    block text.
-
-    The placeholder is itself an empty at-rule (`@stash-kf-N{}`) so that the
-    later selector-rewriting pass ignores it (`_RULE_HEAD_RE` skips selector
-    portions that contain `@`) and treats the trailing `}` as a clean boundary
-    before the next real rule.
-    """
-    placeholders: dict[str, str] = {}
-    out: list[str] = []
-    i = 0
-    while i < len(css):
-        m = _KEYFRAMES_START_RE.search(css, i)
-        if not m:
-            out.append(css[i:])
-            break
-        out.append(css[i:m.start()])
-        # Find the opening brace; if none, give up and emit verbatim.
-        brace = css.find("{", m.end())
-        if brace < 0:
-            out.append(css[m.start():])
-            break
-        depth = 1
-        j = brace + 1
-        while j < len(css) and depth > 0:
-            ch = css[j]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-            j += 1
-        token = f"@stash-kf-{len(placeholders)}{{}}"
-        placeholders[token] = css[m.start():j]
-        out.append(token)
-        i = j
-    return "".join(out), placeholders
-
-
-def _split_top_level_commas(s: str) -> list[str]:
-    """Split `s` on commas that sit at the top level — outside parentheses,
-    square brackets, and quoted strings.
-
-    Needed for CSS selector lists: `:is(h1, h2, h3) { ... }` is a single
-    selector, but a naive `s.split(",")` would shred it into three nonsense
-    fragments (`:is(h1`, `h2`, `h3)`). Functional pseudo-classes like
-    `:is()`, `:not()`, `:where()`, `:has()`, and `:nth-child(2n+1 of ...)`
-    all rely on this behavior, and attribute selectors like `[data-x=","]`
-    can carry a literal comma inside brackets/strings too.
-    """
-    parts: list[str] = []
-    buf: list[str] = []
-    paren = 0
-    bracket = 0
-    in_string: str | None = None
-    i = 0
-    while i < len(s):
-        ch = s[i]
-        if in_string is not None:
-            buf.append(ch)
-            if ch == "\\" and i + 1 < len(s):
-                # Pass through escape sequence atomically so an escaped quote
-                # doesn't end the string.
-                buf.append(s[i + 1])
-                i += 2
-                continue
-            if ch == in_string:
-                in_string = None
-            i += 1
-            continue
-        if ch in ('"', "'"):
-            in_string = ch
-            buf.append(ch)
-        elif ch == "(":
-            paren += 1
-            buf.append(ch)
-        elif ch == ")":
-            if paren > 0:
-                paren -= 1
-            buf.append(ch)
-        elif ch == "[":
-            bracket += 1
-            buf.append(ch)
-        elif ch == "]":
-            if bracket > 0:
-                bracket -= 1
-            buf.append(ch)
-        elif ch == "," and paren == 0 and bracket == 0:
-            parts.append("".join(buf))
-            buf = []
-        else:
-            buf.append(ch)
-        i += 1
-    parts.append("".join(buf))
-    return parts
-
-
-def _scope_css_selectors(css: str) -> str:
-    """Rewrite every non-@-rule selector in `css` so it gains class-level
-    specificity inside the embed's `@scope (.embed-xxx)` block.
-
-    1. Leading `body` / `html` / `:root` tokens are rewritten to `:scope`.
-    2. Other selectors are prefixed with `:scope ` (descendant combinator) so
-       e.g. `h2 { ... }` becomes `:scope h2 { ... }`. Without this boost the
-       host's `.markdown-body h2 { color: ... }` (specificity 0,1,1) beats the
-       source's naked `h2 { ... }` (0,0,1) and headings render in the host's
-       color instead of the source's.
-
-    `@keyframes` blocks are extracted first and spliced back unchanged so we
-    don't try to rewrite their step lists (`0%`, `from`, `to`) as selectors.
-    Selector lists are split with `_split_top_level_commas` so commas inside
-    `:is(...)` / `:not(...)` / attribute selectors don't shred a functional
-    pseudo-class into garbage.
-    """
-    css, keyframes = _extract_keyframes(css)
-
-    def _rewrite(match: re.Match) -> str:
-        boundary = match.group(1)
-        selectors = match.group(2)
-        if not selectors.strip():
-            return match.group(0)
-        parts: list[str] = []
-        for raw in _split_top_level_commas(selectors):
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            stripped = _ROOT_SELECTOR_RE.sub(r":scope", stripped)
-            if not stripped.startswith(":scope"):
-                stripped = f":scope {stripped}"
-            parts.append(stripped)
-        return f"{boundary}{', '.join(parts)} {{"
-
-    rewritten = _RULE_HEAD_RE.sub(_rewrite, css)
-    for token, block in keyframes.items():
-        rewritten = rewritten.replace(token, block)
-    return rewritten
-
-
-# Defensive reset injected into every styled HTML embed. Each `:scope <el>`
-# selector has specificity (0,1,1) — ties with host rules like
-# `.markdown-body th { background: #272738 }` and wins by source order, so
-# host CSS doesn't leak into elements the source didn't explicitly style.
-#
-# `all: revert` resets every property of the matched elements to what the
-# user-agent stylesheet would set, ignoring all author styles from earlier in
-# the cascade (i.e., the host). Source rules with the same selector come
-# *after* this reset in the same author origin, so they win on source order
-# and the source's intended styling lands on top. Source class/id rules
-# (specificity 0,2,0+) beat the reset outright. Anything the source doesn't
-# style falls back to UA defaults (transparent bg, browser-default fonts and
-# borders) — i.e., the embed renders like a standalone HTML page.
-_EMBED_HOST_STYLE_RESET = (
-    ":scope h1, :scope h2, :scope h3, :scope h4, :scope h5, :scope h6, "
-    ":scope p, :scope a, :scope li, :scope ul, :scope ol, :scope dl, "
-    ":scope dt, :scope dd, :scope table, :scope thead, :scope tbody, "
-    ":scope tr, :scope th, :scope td, :scope caption, "
-    ":scope blockquote, :scope figure, :scope figcaption, "
-    ":scope code, :scope pre, :scope kbd, :scope samp, :scope var, "
-    ":scope strong, :scope em, :scope b, :scope i, :scope u, :scope s, "
-    ":scope small, :scope mark, :scope label, :scope hr "
-    "{ all: revert; }\n"
-)
-
-
-def _sanitize_embed_dom(soup) -> None:
-    """In-place: strip scripts and inline event handlers from an embed tree.
-
-    Standalone `.html` files render in a sandboxed iframe (see the
-    `serve_browse` route). Embedded fragments, however, are injected directly
-    into the host document — they share the UI page's origin and have access
-    to its DOM. To keep embed semantics closer to the sandboxed view (and to
-    defend against accidentally executing scripts from un-vetted HTML in the
-    content store), we remove:
-
-      - `<script>` elements
-      - Any `on*` event-handler attribute (onclick, onerror, etc.)
-      - `href`/`src`/`xlink:href`/`action` values that use the `javascript:`
-        scheme
-
-    Styles are intentionally kept — they're already isolated via `@scope`.
-    """
-    for tag in list(soup.find_all("script")):
-        tag.decompose()
-    for tag in soup.find_all(True):
-        # Iterate over a snapshot of attr keys; we mutate the dict in-place.
-        for attr in list(tag.attrs.keys()):
-            if attr.lower().startswith("on"):
-                del tag.attrs[attr]
-            elif attr.lower() in ("href", "src", "xlink:href", "action", "formaction"):
-                value = tag.attrs[attr]
-                if isinstance(value, list):
-                    value = " ".join(value)
-                if isinstance(value, str) and value.strip().lower().startswith("javascript:"):
-                    del tag.attrs[attr]
-
-
-def _rewrite_embed_relative_urls(html_str: str, embed_dir: str) -> str:
-    """Rewrite relative `src`/`href` in an embed fragment to absolute
-    `/ui/raw/...` paths anchored at the embed source's directory.
-
-    The host markdown's `_rewrite_relative_urls` runs once over the final
-    rendered document, but it uses the *embedding markdown's* base_dir — so
-    relative URLs inside an embed (e.g. `images/foo.png` inside
-    `reports/q2.html`) would resolve under the markdown's folder instead of
-    the HTML source's folder. Rewriting here, before insertion, turns them
-    into absolute paths that the later pass leaves alone.
-    """
-    if not embed_dir or embed_dir == ".":
-        # Source sits at the content root; relatives already resolve correctly
-        # via the later pass with base_dir="".
-        return _rewrite_relative_urls(html_str, "")
-    return _rewrite_relative_urls(html_str, embed_dir)
-
-
-def _render_html_embed(raw: str, src: str, embed_dir: str, config: dict) -> str:
-    """Render an HTML fragment for inline embedding.
-
-    With `selector:`, returns the matched subtree(s). Without, returns the
-    document `<body>` (or the whole tree if no body element).
-
-    `<style>` blocks from the source are extracted and re-emitted scoped to a
-    per-embed CSS `@scope` rule, so the source's styling applies to its own
-    fragment without leaking into the host document. A short hash of
-    (src, selector) keys the scope class so multiple embeds from different
-    sources don't collide on shared selectors like `section { ... }`.
-
-    Scripts and event-handler attributes are stripped (see
-    `_sanitize_embed_dom`), and relative URLs are rewritten relative to the
-    source's directory (`embed_dir`).
-    """
-    import hashlib
-
-    from bs4 import BeautifulSoup
-
-    selector = config.get("selector")
-    if selector is not None and not isinstance(selector, str):
-        return _embed_error("'selector' must be a string")
-
-    try:
-        soup = BeautifulSoup(raw, "html.parser")
-    except Exception as exc:
-        return _embed_error(f"failed to parse '{src}': {exc}")
-
-    style_blocks = soup.find_all("style")
-    combined_css = "\n".join(str(s.string or "") for s in style_blocks).strip()
-    for s in style_blocks:
-        s.decompose()
-
-    _sanitize_embed_dom(soup)
-
-    # Always emit the reset — even when the source has no <style> block at
-    # all. Without this, sources like a bare `<div>...<code>...</code></div>`
-    # would still have host markdown rules (e.g. `.markdown-body code
-    # { background: #181825 }`) leak through. Source CSS, if present, gets
-    # the `:scope ` specificity boost so it beats host rules too. See
-    # _scope_css_selectors() for the why.
-    if combined_css:
-        combined_css = _scope_css_selectors(combined_css)
-    combined_css = _EMBED_HOST_STYLE_RESET + combined_css
-
-    if selector:
-        try:
-            matches = soup.select(selector)
-        except Exception as exc:
-            return _embed_error(f"invalid selector '{selector}': {exc}")
-        if not matches:
-            return _embed_error(f"no elements in '{src}' matched selector '{selector}'")
-        fragment = "".join(str(m) for m in matches)
-    else:
-        body = soup.body
-        fragment = body.decode_contents() if body else str(soup)
-
-    fragment = _rewrite_embed_relative_urls(fragment, embed_dir)
-
-    digest = hashlib.sha256(f"{src}|{selector or ''}".encode()).hexdigest()[:10]
-    scope_class = f"embed-{digest}"
-
-    style_html = ""
-    if combined_css:
-        style_html = f"<style>@scope (.{scope_class}) {{\n{combined_css}\n}}</style>"
-
-    return f'{style_html}<div class="embedded-html {scope_class}">{fragment}</div>'
-
-
 def _make_embed_replacer(filesystem: "FileSystem | None", base_dir: str):
     """Build a fenced-block replacer that resolves ```stash-embed blocks.
 
@@ -1024,6 +716,14 @@ def _make_embed_replacer(filesystem: "FileSystem | None", base_dir: str):
 
         resolved = resolve_embed_src(src, base_dir)
         try:
+            canonical = filesystem._resolve_path(resolved).relative_to(filesystem.content_dir)
+            components = (*PurePosixPath(resolved).parts, *canonical.parts)
+            if (
+                any(part.startswith(".") for part in components)
+                or not filesystem._matches_patterns(resolved)
+                or not filesystem._matches_patterns(canonical.as_posix())
+            ):
+                return _embed_error(f"source not available: {src}")
             raw = filesystem.read_file(resolved)
         except (FileNotFoundError, FSFileNotFoundError):
             return _embed_error(f"source not found: {src}")
@@ -1050,13 +750,13 @@ def _make_embed_replacer(filesystem: "FileSystem | None", base_dir: str):
         if embed_type == "openapi":
             return _render_openapi_embed(raw, src, suffix, config)
         if embed_type == "html":
-            # The embed source's parent dir — used to resolve relative URLs
-            # inside the fragment so e.g. `<img src="images/foo.png">` in
-            # `reports/q2.html` resolves under `reports/`, not the embedding
-            # markdown's folder.
-            parent = PurePosixPath(resolved).parent
-            embed_dir = "" if str(parent) in ("", ".") else str(parent)
-            return _render_html_embed(raw, src, embed_dir, config)
+            selector = config.get("selector")
+            if selector is not None and not isinstance(selector, str):
+                return _embed_error("'selector' must be a string")
+            try:
+                return html_preview(raw, resolved, filesystem, selector)
+            except (ValueError, SyntaxError) as exc:
+                return _embed_error(str(exc))
         return _embed_error(f"unknown embed type '{embed_type}' (supported: openapi, html)")
 
     return _replace
@@ -1067,57 +767,28 @@ def _render_markdown(
     filesystem: "FileSystem | None" = None,
     base_dir: str = "",
 ) -> tuple[str, str]:
-    """Render markdown to HTML with extensions. Returns (html, toc_html).
+    """Sanitize Markdown and TOC while preserving server-rendered fences as separate blocks."""
+    slots: dict[str, str] = {}
 
-    Raw HTML in markdown is passed through by design — Stash-MCP stores
-    user-controlled content (personal knowledge base), so constructs like
-    <details>, <img>, and <div> in markdown files are intentionally supported.
-    Do not expose the UI to untrusted third-party content.
-    """
+    def trusted_block(markup: str) -> str:
+        key = secrets.token_hex(16)
+        slots[key] = markup
+        return f'\n\n<div data-stash-slot="{key}"></div>\n\n'
+
     if filesystem is not None:
-        content = _EMBED_FENCE_RE.sub(_make_embed_replacer(filesystem, base_dir), content)
-    content = _CSV_FENCE_RE.sub(_csv_fence_replace, content)
-    converter = md.Markdown(extensions=[
-        "fenced_code",
-        "tables",
-        "nl2br",
-        "toc",
-        "sane_lists",
-        "smarty",
-    ])
-    rendered = converter.convert(content)
-    return rendered, getattr(converter, "toc", "")
+        render_embed = _make_embed_replacer(filesystem, base_dir)
+        content = _EMBED_FENCE_RE.sub(lambda m: trusted_block(render_embed(m)), content)
 
+    def csv_block(match: re.Match) -> str:
+        table = _csv_fence_replace(match)
+        return trusted_block(table) if table != match.group(0) else table
 
-_RELATIVE_URL_RE = re.compile(
-    r'(<(?:img|source|video|audio|iframe)\b[^>]*?\b(?:src)='
-    r'["\'])(?!https?://|data:|/|#)'
-    r'|'
-    r'(<a\b[^>]*?\bhref='
-    r'["\'])(?!https?://|mailto:|data:|/|#)',
-    re.IGNORECASE,
-)
-
-
-def _rewrite_relative_urls(html_str: str, base_dir: str) -> str:
-    """Rewrite relative src/href in rendered HTML to /ui/raw/ or /ui/browse/ paths."""
-    from urllib.parse import quote
-    safe_dir = quote(base_dir, safe="/")
-    if not base_dir:
-        raw_prefix = "/ui/raw/"
-        browse_prefix = "/ui/browse/"
-    else:
-        raw_prefix = f"/ui/raw/{html.escape(safe_dir)}/"
-        browse_prefix = f"/ui/browse/{html.escape(safe_dir)}/"
-
-    def _replace(m: re.Match) -> str:
-        tag_img = m.group(1)
-        tag_a = m.group(2)
-        if tag_img:
-            return tag_img + raw_prefix
-        return tag_a + browse_prefix
-
-    return _RELATIVE_URL_RE.sub(_replace, html_str)
+    content = _CSV_FENCE_RE.sub(csv_block, content)
+    converter = md.Markdown(
+        extensions=["fenced_code", "tables", "nl2br", "toc", "sane_lists", "smarty"]
+    )
+    rendered = clean_markdown(converter.convert(content), base_dir, slots=slots)
+    return rendered, clean_markdown(getattr(converter, "toc", ""), base_dir, toc=True)
 
 
 def _render_csv(content: str, suffix: str) -> tuple[str, str]:
@@ -1680,12 +1351,10 @@ h2{font-size:17px;color:#e0e4f0;margin-bottom:12px;font-weight:500}
 .error-msg{color:#f38ba8;background:rgba(243,139,168,0.08);padding:12px;
 border-radius:4px;border-left:3px solid #f38ba8;margin-bottom:12px}
 
-/* mermaid diagrams */
-.markdown-body .mermaid,.viewer-mermaid .mermaid{background:#181825;
-padding:1.5rem;border-radius:6px;margin-bottom:1.5rem;display:flex;
-justify-content:center;position:relative}
-.mermaid-hint{position:absolute;top:6px;right:10px;font-size:10px;
-color:#585b70;pointer-events:none;z-index:1}
+/* Mermaid frames */
+.mermaid-preview{display:block;border:1px solid #313244;border-radius:6px;
+background:#181825;width:100%;height:clamp(16rem,45vh,28rem);margin-bottom:1.5rem}
+.viewer-mermaid .mermaid-preview{height:clamp(20rem,65vh,48rem);margin-bottom:0}
 
 /* rich content viewers */
 .viewer-image{display:flex;justify-content:center;align-items:center;flex:1;
@@ -1697,10 +1366,6 @@ margin-top:12px}
 .viewer-html-frame{flex:1;border:1px solid #313244;border-radius:6px;
 overflow:hidden;min-height:400px;background:#fff}
 .viewer-html-frame iframe{width:100%;height:100%;border:none;min-height:600px}
-.viewer-mermaid{display:flex;justify-content:center;align-items:center;flex:1;
-padding:2rem;min-height:300px}
-.viewer-mermaid .mermaid{background:#181825;padding:2rem;border-radius:6px;
-display:flex;justify-content:center;width:100%;overflow-x:auto}
 .viewer-toolbar{display:flex;align-items:center;gap:8px;padding:8px 0;
 margin-bottom:8px;flex-shrink:0}
 .viewer-toolbar .badge{display:inline-flex;align-items:center;gap:4px;
@@ -1758,21 +1423,11 @@ background:#181825;overflow:hidden}
    The source's own body styles (via @scope) override these when set, so dark-
    themed source HTML still renders dark. The point is that neutral source HTML
    (no body bg/color) doesn't disappear into Stash's dark theme. */
-.embedded-html{margin:1.5rem 0;padding:18px 22px;border:1px solid #313244;
-border-radius:8px;background:#fff;color:#1e1e2e;color-scheme:light;overflow:auto}
-/* Trim outside margins along the last-child chain so neither the source's
-   own stacking margins (e.g. `section { margin-bottom: 2rem }`) nor UA
-   defaults on deep-nested last children (e.g. `<ol>` inside the final
-   section) create dead space at the bottom of the wrapper. Same for the
-   first-child chain at the top. Specificity (0,2,0) and higher beats the
-   source's `:scope <el>` rules (0,1,1). Three levels covers the typical
-   nesting: wrapper > section > ol > li. */
-.embedded-html > *:first-child,
-.embedded-html > *:first-child > *:first-child,
-.embedded-html > *:first-child > *:first-child > *:first-child{margin-top:0}
-.embedded-html > *:last-child,
-.embedded-html > *:last-child > *:last-child,
-.embedded-html > *:last-child > *:last-child > *:last-child{margin-bottom:0}
+.embedded-html{margin:1.5rem 0;border:1px solid #313244;border-radius:8px;overflow:hidden}
+.embedded-html iframe{display:block;width:100%;height:200px;border:0;background:white}
+.preview-open-link{display:block;padding:6px 10px}
+.preview-open-link[hidden]{display:none}
+
 
 /* openapi schema viewer */
 .viewer-openapi{padding:24px 32px}
@@ -2001,131 +1656,27 @@ var _unsaved=false;
   }
 })();
 
-function _initPanZoom(wrap){
-  if(!wrap.firstElementChild)return;
-  var child=wrap.firstElementChild;
-  var scale=1,tx=0,ty=0,panning=false,px=0,py=0,ptx=0,pty=0;
-  var MIN=0.2,MAX=5;
-  child.style.transformOrigin='0 0';
-  function apply(){child.style.transform='translate('+tx+'px,'+ty+'px) scale('+scale+')';}
-  function zoomAt(cx,cy,factor){
-    var ns=Math.min(Math.max(scale*factor,MIN),MAX);
-    var rect=wrap.getBoundingClientRect();
-    var mx=cx-rect.left, my=cy-rect.top;
-    tx=mx-(mx-tx)*(ns/scale); ty=my-(my-ty)*(ns/scale);
-    scale=ns; apply();
-  }
-  // Wheel handler:
-  //  - ctrlKey set → trackpad pinch (browser convention) or ctrl+wheel: zoom.
-  //    Uses an exponential curve so pinch tracks the gesture smoothly instead
-  //    of stepping in fixed 10% increments.
-  //  - Otherwise → if we're zoomed in, pan the embed using deltaX/deltaY
-  //    (handles two-finger trackpad pan). At scale=1 we let the wheel pass
-  //    through so the page can scroll normally past the diagram.
-  wrap.addEventListener('wheel',function(e){
-    if(e.ctrlKey){
-      e.preventDefault();
-      zoomAt(e.clientX,e.clientY,Math.exp(-e.deltaY*0.01));
-      return;
-    }
-    if(scale>1.001){
-      e.preventDefault();
-      tx-=e.deltaX; ty-=e.deltaY; apply();
-    }
-  },{passive:false});
-  // Safari trackpad gesture events — same logic, different API.
-  var gestureScale=1;
-  wrap.addEventListener('gesturestart',function(e){e.preventDefault();gestureScale=scale;});
-  wrap.addEventListener('gesturechange',function(e){
-    e.preventDefault();
-    var ns=Math.min(Math.max(gestureScale*e.scale,MIN),MAX);
-    zoomAt(e.clientX,e.clientY,ns/scale);
-  });
-  wrap.addEventListener('gestureend',function(e){e.preventDefault();});
-  wrap.addEventListener('mousedown',function(e){
-    if(e.target.closest('a'))return;
-    panning=true;px=e.clientX;py=e.clientY;ptx=tx;pty=ty;
-    wrap.style.cursor='grabbing';e.preventDefault();
-  });
-  document.addEventListener('mousemove',function(e){
-    if(!panning)return;
-    tx=ptx+(e.clientX-px);ty=pty+(e.clientY-py);apply();
-  });
-  document.addEventListener('mouseup',function(){
-    if(panning){panning=false;wrap.style.cursor='grab';}
-  });
-  // Touch handlers for actual touchscreens (iPad, hybrid laptops). One finger
-  // pans; two fingers pinch-zoom around the midpoint.
-  var t1=null,t2=null,touchStartDist=0,touchStartScale=1,touchStartMid=null;
-  function dist(a,b){var dx=a.clientX-b.clientX,dy=a.clientY-b.clientY;return Math.hypot(dx,dy);}
-  function mid(a,b){return{x:(a.clientX+b.clientX)/2,y:(a.clientY+b.clientY)/2};}
-  wrap.addEventListener('touchstart',function(e){
-    if(e.touches.length===1){
-      t1=e.touches[0];t2=null;
-      px=t1.clientX;py=t1.clientY;ptx=tx;pty=ty;panning=true;
-    }else if(e.touches.length===2){
-      panning=false;
-      t1=e.touches[0];t2=e.touches[1];
-      touchStartDist=dist(t1,t2);touchStartScale=scale;touchStartMid=mid(t1,t2);
-    }
-    if(e.touches.length>0)e.preventDefault();
-  },{passive:false});
-  wrap.addEventListener('touchmove',function(e){
-    if(e.touches.length===1&&panning){
-      e.preventDefault();
-      tx=ptx+(e.touches[0].clientX-px);ty=pty+(e.touches[0].clientY-py);apply();
-    }else if(e.touches.length===2&&touchStartDist>0){
-      e.preventDefault();
-      var d=dist(e.touches[0],e.touches[1]);
-      var ns=Math.min(Math.max(touchStartScale*(d/touchStartDist),MIN),MAX);
-      zoomAt(touchStartMid.x,touchStartMid.y,ns/scale);
-    }
-  },{passive:false});
-  wrap.addEventListener('touchend',function(e){
-    if(e.touches.length<2){touchStartDist=0;}
-    if(e.touches.length===0){panning=false;}
-  });
-  wrap.style.cursor='grab';
-  wrap.style.overflow='hidden';
-}
-
-if(typeof mermaid!=='undefined'){
-  mermaid.initialize({
-    startOnLoad:false,
-    theme:'dark',
-    themeVariables:{
-      primaryColor:'#94e2d5',
-      primaryTextColor:'#cdd6f4',
-      primaryBorderColor:'#313244',
-      lineColor:'#7f849c',
-      secondaryColor:'#272738',
-      tertiaryColor:'#1e1e2e',
-      background:'#181825',
-      mainBkg:'#272738',
-      nodeBorder:'#94e2d5',
-    }
-  });
-  document.querySelectorAll('pre code.language-mermaid').forEach(function(block){
-    var pre=block.parentElement;
-    var container=document.createElement('div');
-    container.className='mermaid';
-    container.textContent=block.textContent;
-    pre.parentElement.replaceChild(container,pre);
-  });
-  mermaid.run().then(function(){
-    document.querySelectorAll('.mermaid').forEach(function(el){
-      _initPanZoom(el);
-      var hint=document.createElement('span');
-      hint.className='mermaid-hint';
-      hint.textContent='Pinch or ⌃scroll to zoom · Drag to pan';
-      el.appendChild(hint);
-    });
-  });
-}
+document.querySelectorAll('pre > code.language-mermaid').forEach(function(block){
+  const frame=document.createElement('iframe');
+  frame.className='mermaid-preview';
+  frame.title='Mermaid diagram';
+  frame.setAttribute('sandbox','allow-scripts');
+  frame.referrerPolicy='no-referrer';
+  frame.loading='lazy';
+  frame.src='/ui/mermaid-preview#'+encodeURIComponent(block.textContent);
+  block.parentElement.replaceWith(frame);
+});
 
 // Gantt code blocks in markdown
 if(typeof StashGantt!=='undefined'){
-  document.querySelectorAll('pre code.language-gantt').forEach(function(block){
+  var standalone=document.getElementById('gantt-root');
+  if(standalone && standalone.dataset.chart){
+    StashGantt.render(standalone,JSON.parse(standalone.dataset.chart),{
+      readOnly:!standalone.dataset.savePath,
+      savePath:standalone.dataset.savePath,revision:standalone.dataset.revision
+    });
+  }
+  document.querySelectorAll('.markdown-body pre code.language-gantt').forEach(function(block){
     var yaml=block.textContent;
     var pre=block.parentElement;
     var container=document.createElement('div');
@@ -2241,13 +1792,13 @@ def _page(
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="UTF-8"><script src="{_static_url("vendor/document-previews.js")}"></script>
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)} – Stash-MCP</title>
 <style>{_CSS}</style>
 <link rel="stylesheet" href="{_static_url("vendor/github-dark.min.css")}">
 <script src="{_static_url("vendor/highlight.min.js")}"></script>
 <script src="{_static_url("vendor/languages/terraform.min.js")}"></script>
-<script src="{_static_url("vendor/mermaid.min.js")}"></script>
 <script src="{_static_url("vendor/stash-gantt.js")}"></script>
 </head>
 <body>
@@ -2306,12 +1857,152 @@ def _sidebar_html(
 # ---------------------------------------------------------------------------
 
 
+class _GanttDateEdit(BaseModel):
+    section: int = Field(ge=0)
+    task: int = Field(ge=0)
+    start: date
+    end: date
+
+
+class _GanttSchedule(BaseModel):
+    revision: str
+    changes: list[_GanttDateEdit]
+
+
+def _gantt_revision(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _gantt_chart_data(source: str) -> dict:
+    """Project chart fields into plain scalar data for the standalone and fenced viewers."""
+    data = _yaml.safe_load(source)
+    if not isinstance(data, dict) or not isinstance(data.get("sections"), list):
+        raise ValueError("Expected a sections list")
+
+    def fields(mapping, names):
+        if not isinstance(mapping, dict):
+            raise ValueError("Sections and tasks must be mappings")
+        result = {}
+        for name in names:
+            if name in mapping and mapping[name] is not None:
+                value = mapping[name]
+                if not isinstance(value, (str, int, float, date)):
+                    raise ValueError(f"Expected a scalar for {name}")
+                result[name] = value.isoformat() if isinstance(value, date) else str(value)
+        return result
+
+    chart = fields(data, ("title",))
+    sections = []
+    for section in data["sections"]:
+        entry = fields(section, ("name",))
+        tasks = section.get("tasks", [])
+        if not isinstance(tasks, list):
+            raise ValueError("Expected a tasks list")
+        entry["tasks"] = [
+            fields(task, ("id", "title", "start", "end", "duration", "depends")) for task in tasks
+        ]
+        sections.append(entry)
+    chart["sections"] = sections
+    return chart
+
+
+def _reschedule_shared_gantt(source: str, changes: list[_GanttDateEdit]) -> str:
+    """Detach edited rows when an alias or merge supplies their original values."""
+    data = _yaml.safe_load(source)
+    try:
+        sections = list(data["sections"])
+        for change in changes:
+            if change.end < change.start:
+                raise ValueError("The task ends before its start")
+            section = dict(sections[change.section])
+            tasks = list(section["tasks"])
+            task = dict(tasks[change.task])
+            if "start" not in task:
+                raise ValueError("Expected a task start date")
+            for key, value in (("start", change.start), ("end", change.end)):
+                if key == "start" or task.get("end") is not None:
+                    task[key] = value.isoformat() if isinstance(task.get(key), str) else value
+            tasks[change.task] = task
+            section["tasks"] = tasks
+            sections[change.section] = section
+        data["sections"] = sections
+    except (IndexError, KeyError, TypeError) as exc:
+        raise ValueError("The chart no longer contains that task") from exc
+    return _yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+
+
+def _reschedule_gantt(source: str, changes: list[_GanttDateEdit]) -> str:
+    """Replace date scalars in place so comments, unknown fields and duration styles survive."""
+    root = _yaml.compose(source, Loader=_yaml.SafeLoader)
+
+    def field(node, key):
+        if isinstance(node, _yaml.MappingNode):
+            for name, value in reversed(node.value):
+                if name.value == key:
+                    return value
+        return None
+
+    def item(node, index):
+        if not isinstance(node, _yaml.SequenceNode) or index >= len(node.value):
+            raise ValueError("The chart no longer contains that task")
+        return node.value[index]
+
+    # Aliases share Node objects. Editing their definition would also
+    # reschedule another task, even if its own row was never dragged.
+    seen, shared = set(), set()
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            shared.add(node)
+            continue
+        seen.add(node)
+        if isinstance(node, _yaml.MappingNode):
+            pending.extend(value for _, value in node.value)
+        elif isinstance(node, _yaml.SequenceNode):
+            pending.extend(node.value)
+
+    sections = field(root, "sections")
+    replacements = {}
+    for change in changes:
+        section = item(sections, change.section)
+        tasks = field(section, "tasks")
+        task = item(tasks, change.task)
+        if shared.intersection((sections, section, tasks, task)) or field(task, "<<") is not None:
+            return _reschedule_shared_gantt(source, changes)
+        if change.end < change.start:
+            raise ValueError("The task ends before its start")
+        for name, value in (("start", change.start), ("end", change.end)):
+            node = field(task, name)
+            if name == "end" and (node is None or node.tag == "tag:yaml.org,2002:null"):
+                continue  # Keep duration-based tasks in their original form.
+            if not isinstance(node, _yaml.ScalarNode):
+                return _reschedule_shared_gantt(source, changes)
+            start, end = node.start_mark.index, node.end_mark.index
+            if not (task.start_mark.index <= start < end <= task.end_mark.index):
+                return _reschedule_shared_gantt(source, changes)
+            token = source[start:end]
+            if node in shared or token.lstrip().startswith(("&", "!")):
+                return _reschedule_shared_gantt(source, changes)
+            replacement = value.isoformat()
+            if node.style in ("'", '"'):
+                replacement = f"{node.style}{replacement}{node.style}"
+            elif token.endswith("\n"):
+                replacement += "\n"
+            replacements[start, end] = replacement
+    for (start, end), value in sorted(replacements.items(), reverse=True):
+        source = source[:start] + value + source[end:]
+    return source
+
+
 def create_ui_router(
     filesystem: FileSystem,
     search_engine=None,
     read_only: bool = False,
     git_backend=None,
     link_index: LinkIndex | None = None,
+    *,
+    emit_event=emit,
 ) -> APIRouter:
     """Create UI router with content browser & editor.
 
@@ -2332,6 +2023,49 @@ def create_ui_router(
     if link_index is None:
         link_index = LinkIndex(filesystem)
     router = APIRouter()
+
+    @router.get("/ui/mermaid-preview", response_class=HTMLResponse)
+    async def mermaid_preview():
+        # Only these two local scripts may execute. The URL fragment carries
+        # the source to the browser without including it in HTTP requests.
+        nonce = secrets.token_urlsafe(24)
+        policy = (
+            "sandbox allow-scripts; default-src 'none'; "
+            f"script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+            "img-src data:; font-src data:; base-uri 'none'; form-action 'none'; "
+            "frame-ancestors 'self'"
+        )
+        page = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mermaid diagram</title>
+<style>
+*{{box-sizing:border-box}}html,body{{height:100%;margin:0}}
+body{{background:#181825;color:#cdd6f4;font:14px system-ui,sans-serif}}
+#viewport{{height:100%;overflow:hidden;touch-action:none;cursor:grab}}
+#diagram{{height:100%;display:grid;place-items:center;padding:16px;transform-origin:0 0}}
+#diagram svg{{display:block;max-width:100%;max-height:100%}}
+nav{{position:absolute;right:8px;top:8px;display:flex;gap:3px}}
+button{{background:#272738;color:#cdd6f4;border:1px solid #585b70;border-radius:4px;
+font:inherit;min-width:28px;height:28px;cursor:pointer}}
+button:focus-visible{{outline:2px solid #94e2d5}}
+#feedback{{padding:12px;white-space:pre-wrap;overflow-wrap:anywhere}}
+[hidden]{{display:none!important}}
+</style>
+<script defer nonce="{nonce}" src="{_static_url("vendor/mermaid.min.js")}"></script>
+<script defer nonce="{nonce}" src="{_static_url("mermaid-preview.js")}"></script>
+</head><body><p id="feedback" role="status">Loading diagram…</p>
+<div id="viewport" hidden><div id="diagram"></div></div>
+<nav aria-label="Diagram controls" hidden>
+<button id="zoom-out" aria-label="Zoom out">−</button>
+<button id="zoom-in" aria-label="Zoom in">+</button>
+<button id="reset" aria-label="Reset pan and zoom">Reset</button>
+</nav></body></html>"""
+        return HTMLResponse(page, headers={
+            "Content-Security-Policy": policy,
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        })
 
     def _is_visible_path(path: str, *, allow_directory: bool = False) -> bool:
         """Apply the content browser's containment, hidden-path, and glob rules."""
@@ -2598,7 +2332,7 @@ def create_ui_router(
 
             escaped_content = html.escape(content) if content else ""
             toc_html = ""
-            escaped_path = html.escape(path)
+            escaped_path = html.escape(quote(path, safe="/"))
 
             if suffix in _IMAGE_EXTENSIONS:
                 raw_url = f"/ui/raw/{escaped_path}"
@@ -2624,58 +2358,46 @@ def create_ui_router(
                     f'</div></div>'
                 )
             elif suffix in _HTML_EXTENSIONS:
-                b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
-                raw_url = f"/ui/raw/{escaped_path}"
+                raw_url = "/ui/raw/" + html.escape(quote(path, safe="/"))
                 center = (
-                    f'<div class="viewer-toolbar">'
+                    '<div class="viewer-toolbar">'
                     f'<span class="badge">{_icon("globe")} text/html</span>'
-                    f'<a href="{raw_url}" target="_blank" class="btn-raw">'
+                    f'<a href="{raw_url}" target="_blank" rel="noopener noreferrer" '
+                    'class="btn-raw">'
                     f'{_icon("external-link")} Open in new tab</a></div>'
-                    f'<div class="viewer-html-frame">'
-                    f'<iframe src="data:text/html;base64,{b64}" '
-                    f'sandbox="allow-scripts" '
-                    f'title="{html.escape(PurePosixPath(path).name)}"></iframe></div>'
+                    + html_preview(content, path, filesystem, standalone=True)
                 )
             elif suffix in _MERMAID_EXTENSIONS:
                 center = (
                     f'<div class="viewer-toolbar">'
                     f'<span class="badge">{_icon("git-branch")} Mermaid diagram</span></div>'
                     f'<div class="viewer-mermaid">'
-                    f'<div class="mermaid">{escaped_content}</div></div>'
+                    f'<iframe class="mermaid-preview" title="Mermaid diagram" '
+                    f'sandbox="allow-scripts" referrerpolicy="no-referrer" '
+                    f'src="/ui/mermaid-preview#{quote(content, safe="")}"></iframe></div>'
                 )
             elif suffix in _GANTT_EXTENSIONS:
-                gantt_data = None
-                gantt_error = False
                 try:
-                    gantt_data = _yaml.safe_load(content)
-                except Exception as exc:
-                    gantt_error = True
+                    chart = _gantt_chart_data(content)
+                    payload = html.escape(_json.dumps(chart), quote=True)
+                    edit_attrs = "" if read_only else (
+                        f' data-save-path="{html.escape(path, quote=True)}"'
+                        f' data-revision="{_gantt_revision(content)}"'
+                    )
                     center = (
-                        f'<div class="error-msg">Invalid YAML: {html.escape(str(exc))}</div>'
+                        f'<div class="viewer-gantt" id="gantt-root"'
+                        f' data-chart="{payload}"{edit_attrs}></div>'
+                    )
+                except (ValueError, _yaml.YAMLError, RecursionError) as exc:
+                    center = (
+                        f'<div class="error-msg">Invalid Gantt chart: {html.escape(str(exc))}</div>'
                         f'<div class="viewer-content"><pre>{escaped_content}</pre></div>'
                     )
-                if gantt_data is not None:
-                    js_data = _json.dumps(gantt_data, default=str).replace("</", "<\\/")
-                    js_path = _json.dumps(path).replace("</", "<\\/")
-                    ro_flag = "true" if read_only else "false"
-                    center = (
-                        f'<div class="viewer-gantt" id="gantt-root"></div>'
-                        f'<script>'
-                        f'document.addEventListener("DOMContentLoaded",function(){{'
-                        f'StashGantt.render(document.getElementById("gantt-root"),'
-                        f'{js_data},{{savePath:{js_path},readOnly:{ro_flag}}});'
-                        f'}});</script>'
-                    )
-                elif not gantt_error:
-                    center = (
-                        f'<div class="viewer-content"><pre>{escaped_content}</pre></div>'
-                    )
-            elif path.endswith((".md", ".markdown")):
+            elif suffix in {".md", ".markdown"}:
                 base_dir = str(PurePosixPath(path).parent)
                 if base_dir == ".":
                     base_dir = ""
                 rendered, toc_html = _render_markdown(content, filesystem, base_dir)
-                rendered = _rewrite_relative_urls(rendered, base_dir)
                 center = (
                     f'<div class="viewer-content markdown-body">{rendered}</div>'
                 )
@@ -2851,11 +2573,28 @@ def create_ui_router(
         """Parse Gantt YAML and return JSON for the client-side renderer."""
         from fastapi.responses import JSONResponse
         try:
-            data = _yaml.safe_load(yaml)
-            return JSONResponse(_json.loads(_json.dumps(data, default=str)))
-        except Exception as exc:
-            logger.warning("Gantt YAML parse error: %s", exc)
+            return JSONResponse(_gantt_chart_data(yaml))
+        except (ValueError, _yaml.YAMLError, RecursionError):
             return JSONResponse({"error": "Invalid Gantt YAML"}, status_code=400)
+
+    @router.put("/ui/gantt-schedule/{path:path}")
+    async def ui_save_gantt(path: str, schedule: _GanttSchedule):
+        if read_only:
+            raise HTTPException(403, "This Stash-MCP instance is read-only")
+        if PurePosixPath(path).suffix.lower() not in _GANTT_EXTENSIONS:
+            raise HTTPException(400, "Expected a standalone Gantt chart")
+        try:
+            content = filesystem.read_file(path)
+            if schedule.revision != _gantt_revision(content):
+                raise HTTPException(409, "The chart changed on disk. Reload before saving.")
+            updated = _reschedule_gantt(content, schedule.changes)
+            filesystem.write_file(path, updated)
+        except FSFileNotFoundError as exc:
+            raise HTTPException(404, "Chart not found") from exc
+        except (InvalidPathError, ValueError, _yaml.YAMLError, RecursionError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        emit_event(CONTENT_UPDATED, path)
+        return {"revision": _gantt_revision(updated)}
 
     # --- raw file serving (images, SVG, HTML) ---
     @router.get("/ui/raw/{path:path}")
@@ -2873,11 +2612,15 @@ def create_ui_router(
             data = full.read_bytes()
         except Exception as exc:
             return Response(content=f"Error: {exc}", status_code=500)
-        suffix = PurePosixPath(path).suffix.lower()
-        headers: dict[str, str] = {}
-        if suffix in _HTML_EXTENSIONS or suffix in _SVG_EXTENSIONS:
-            headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
-            headers["Content-Disposition"] = "inline"
+        headers = {
+            "Content-Security-Policy": (
+                "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; "
+                "frame-ancestors 'none'; "
+                "style-src 'unsafe-inline'; img-src data:"
+            ),
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        }
         return Response(content=data, media_type=mime, headers=headers)
 
     # --- edit ---
@@ -3022,7 +2765,7 @@ def create_ui_router(
         try:
             is_new = not filesystem.file_exists(path)
             filesystem.write_file(path, content)
-            emit(CONTENT_CREATED if is_new else CONTENT_UPDATED, path)
+            emit_event(CONTENT_CREATED if is_new else CONTENT_UPDATED, path)
         except Exception as exc:
             logger.error(f"UI save error: {exc}")
             # Fall back to edit page with error shown via redirect
@@ -3039,7 +2782,7 @@ def create_ui_router(
         destination = destination.strip("/")
         try:
             filesystem.move_file(path, destination)
-            emit(CONTENT_MOVED, destination, source_path=path)
+            emit_event(CONTENT_MOVED, destination, source_path=path)
         except Exception as exc:
             logger.error(f"UI move error: {exc}")
             return RedirectResponse(url=f"/ui/browse/{path}", status_code=303)
@@ -3057,7 +2800,7 @@ def create_ui_router(
             parent = ""
         try:
             filesystem.delete_file(path)
-            emit(CONTENT_DELETED, path)
+            emit_event(CONTENT_DELETED, path)
         except Exception as exc:
             logger.error(f"UI delete error: {exc}")
         return RedirectResponse(url=f"/ui/browse/{parent}", status_code=303)
