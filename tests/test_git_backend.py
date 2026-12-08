@@ -3,6 +3,7 @@
 import os
 import shlex
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -1090,3 +1091,223 @@ class TestMaybeCloneRepoSyncURL:
             ["git", "remote", "get-url", "origin"], cwd=target, text=True
         ).strip()
         assert str(bare) in remote_url
+
+
+def _git_at(root: Path, *args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+
+def test_private_checkout_and_publication_preserve_unrelated_work(tmp_path):
+    _init_repo(tmp_path)
+    for name in ("stage", "dirty", "remove"):
+        (tmp_path / name).write_text("v1")
+    _git_at(tmp_path, "add", "-A")
+    _git_at(tmp_path, "commit", "-qm", "more content")
+    (tmp_path / "stage").write_text("index")
+    _git_at(tmp_path, "add", "stage")
+    (tmp_path / "stage").write_text("working copy")
+    (tmp_path / "dirty").write_text("unstaged")
+    (tmp_path / "local").write_text("untracked")
+    git = GitBackend(tmp_path)
+    draft = git.create_draft()
+    try:
+        assert not draft.path.is_relative_to(tmp_path)
+        private_admin = Path(_git_at(draft.path, "rev-parse", "--absolute-git-dir"))
+        assert not private_admin.is_relative_to(tmp_path)
+        assert _git_at(draft.path, "rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
+        assert (draft.path / "stage").read_text() == "v1"
+        assert not (draft.path / "local").exists()
+        (draft.path / "README.md").write_text("published")
+        (draft.path / "remove").unlink()
+        (draft.path / "name\nwith newline").write_bytes(b"\x00\xfe")
+        assert (tmp_path / "README.md").read_text() != "published"
+        revision, changes = git.publish_draft(draft, "edit", "Other Author <author@example.org>")
+        assert revision == _git_at(tmp_path, "rev-parse", "HEAD")
+        assert draft.base == _git_at(tmp_path, "rev-parse", "HEAD^")
+        author = _git_at(tmp_path, "log", "-1", "--format=%an <%ae>")
+        assert author == "Other Author <author@example.org>"
+        assert {(c.path, c.status) for c in changes} == {
+            ("README.md", "M"), ("remove", "D"), ("name\nwith newline", "A"),
+        }
+        assert (tmp_path / "README.md").read_text() == "published"
+        assert (tmp_path / "name\nwith newline").read_bytes() == b"\x00\xfe"
+        assert not (tmp_path / "remove").exists()
+        assert _git_at(tmp_path, "show", ":stage") == "index"
+        assert (tmp_path / "stage").read_text() == "working copy"
+        assert (tmp_path / "dirty").read_text() == "unstaged"
+        assert (tmp_path / "local").read_text() == "untracked"
+        assert _git_at(tmp_path, "show", "HEAD:stage") == "v1"
+    finally:
+        git.discard_draft(draft)
+        git.discard_draft(draft)
+    assert not draft.path.exists()
+
+
+@pytest.mark.parametrize("kind", ["unstaged", "staged", "untracked", "ignored", "ancestor"])
+def test_draft_rejects_dirty_paths_and_can_be_retried(tmp_path, kind):
+    _init_repo(tmp_path)
+    git = GitBackend(tmp_path)
+    draft = git.create_draft()
+    try:
+        target = "README.md" if kind in {"staged", "unstaged"} else "new"
+        if kind == "ignored":
+            (tmp_path / ".git" / "info" / "exclude").write_text("new\n")
+        if kind == "ancestor":
+            target = "dir/file"
+            (draft.path / "dir").mkdir()
+            obstacle = tmp_path / "dir"
+        else:
+            obstacle = tmp_path / target
+        (draft.path / target).write_text("transaction value")
+        obstacle.write_text("another writer")
+        if kind == "staged":
+            _git_at(tmp_path, "add", target)
+        with pytest.raises(RuntimeError):
+            git.publish_draft(draft, "first attempt")
+        assert _git_at(tmp_path, "rev-parse", "HEAD") == draft.base
+        assert obstacle.read_text() == "another writer"
+        assert (draft.path / target).read_text() == "transaction value"
+        if kind in {"staged", "unstaged"}:
+            _git_at(tmp_path, "restore", "--staged", "--worktree", target)
+        else:
+            obstacle.unlink()
+        revision, _ = git.publish_draft(draft, "retry")
+        assert revision == _git_at(tmp_path, "rev-parse", "HEAD")
+        assert (tmp_path / target).read_text() == "transaction value"
+    finally:
+        git.discard_draft(draft)
+
+
+def test_noop_and_stale_draft_leave_live_state_untouched(tmp_path):
+    _init_repo(tmp_path)
+    git = GitBackend(tmp_path)
+    draft = git.create_draft()
+    try:
+        assert git.publish_draft(draft, "noop") == (draft.base, [])
+        (draft.path / "private").write_text("draft")
+        _git_at(tmp_path, "switch", "-qc", "another-branch")
+        with pytest.raises(RuntimeError, match="changed"):
+            git.publish_draft(draft, "wrong branch")
+        _git_at(tmp_path, "switch", "-q", "-")
+        _git_at(tmp_path, "commit", "--allow-empty", "-qm", "new revision")
+        with pytest.raises(RuntimeError, match="changed"):
+            git.publish_draft(draft, "different HEAD")
+        assert not (tmp_path / "private").exists()
+    finally:
+        git.discard_draft(draft)
+
+
+def test_transaction_root_and_initial_revision_are_checked(tmp_path):
+    _init_repo(tmp_path, initial_commit=False)
+    nested = tmp_path / "docs"
+    nested.mkdir()
+    with pytest.raises(RuntimeError, match="root of a Git working tree"):
+        GitBackend(nested).create_draft()
+    with pytest.raises(RuntimeError, match="initial Git commit"):
+        GitBackend(tmp_path).create_draft()
+
+
+def test_push_exact_revision_after_live_branch_advances(tmp_path):
+    repo = tmp_path / "live"
+    remote = tmp_path / "remote.git"
+    _init_repo(repo)
+    _git_at(tmp_path, "init", "--bare", str(remote))
+    _git_at(repo, "remote", "add", "origin", str(remote))
+    git = GitBackend(repo)
+    published = _git_at(repo, "rev-parse", "HEAD")
+    _git_at(repo, "commit", "--allow-empty", "-qm", "later")
+    git.push_commit("origin", "main", published)
+    git.push_commit("origin", "main", published)
+    assert _git_at(remote, "rev-parse", "refs/heads/main") == published
+
+
+def test_interrupted_checkout_blocks_writers_and_keeps_recovery_information(tmp_path, monkeypatch):
+    import json
+
+    import stash_mcp.git_backend as backend_module
+
+    _init_repo(tmp_path)
+    git = GitBackend(tmp_path)
+    draft = git.create_draft()
+    (draft.path / "private-note").write_text("requested change")
+    real = backend_module._local_git
+
+    def fail_after_checkout(directory, *args):
+        result = real(directory, *args)
+        if args[:3] == ("read-tree", "-m", "-u"):
+            raise RuntimeError("interrupted after updating the real index")
+        return result
+
+    try:
+        monkeypatch.setattr(backend_module, "_local_git", fail_after_checkout)
+        with pytest.raises(RuntimeError, match="publication interrupted"):
+            git.publish_draft(draft, "note")
+        journal = tmp_path / ".git" / "stash-publication.json"
+        record = json.loads(journal.read_text())
+        assert record["base"] == _git_at(tmp_path, "rev-parse", "HEAD")
+        assert _git_at(tmp_path, "show", record["revision"] + ":private-note") == "requested change"
+        with pytest.raises(RuntimeError, match="Interrupted Stash publication"):
+            git.validate()
+        with pytest.raises(RuntimeError, match="Interrupted Stash publication"):
+            git.create_draft()
+        # Model the operator confirming the checkout/index and completing the
+        # pending compare-and-swap, or a crash after the ref was committed.
+        _git_at(tmp_path, "update-ref", "HEAD", record["revision"], record["base"])
+        git.validate()
+        assert not journal.exists()
+        assert _git_at(tmp_path, "status", "--porcelain") == ""
+    finally:
+        git.discard_draft(draft)
+
+
+def test_competing_drafts_conflict_across_backends(tmp_path):
+    from filelock import Timeout
+
+    _init_repo(tmp_path)
+    first = GitBackend(tmp_path)
+    second = GitBackend(tmp_path)
+    with first.publication_lock():
+        with pytest.raises(Timeout):
+            second.publication_lock().acquire(timeout=0)
+        child = subprocess.run(
+            [sys.executable, "-c", (
+                "from filelock import FileLock, Timeout\n"
+                "import sys\n"
+                "try: FileLock(sys.argv[1]).acquire(timeout=0)\n"
+                "except Timeout: sys.exit(0)\n"
+                "sys.exit(1)\n"
+            ), str(second.publication_lock().lock_file)],
+            capture_output=True,
+        )
+        assert child.returncode == 0
+    a = first.create_draft()
+    b = second.create_draft()
+    try:
+        (a.path / "first").write_text("one")
+        (b.path / "second").write_text("two")
+        first.publish_draft(a, "first")
+        with pytest.raises(RuntimeError, match="HEAD or branch changed"):
+            second.publish_draft(b, "second")
+        assert (tmp_path / "first").is_file()
+        assert not (tmp_path / "second").exists()
+        assert (b.path / "second").read_text() == "two"
+    finally:
+        first.discard_draft(a)
+        second.discard_draft(b)
+
+
+def test_git_reads_treat_paths_literally_and_require_commit_for_diff(tmp_path):
+    _init_repo(tmp_path)
+    for path in ("[notes].md", "s.md", "-guide.md"):
+        (tmp_path / path).write_text(path + "\n")
+        _git_at(tmp_path, "--literal-pathspecs", "add", "--", path)
+        _git_at(tmp_path, "commit", "-qm", f"created {path}")
+    git = GitBackend(tmp_path)
+    assert [entry.message for entry in git.log("[notes].md")] == ["created [notes].md"]
+    assert [line.content for line in git.blame("-guide.md")] == ["-guide.md"]
+    (tmp_path / "[notes].md").write_text("updated notes\n")
+    (tmp_path / "s.md").write_text("updated other\n")
+    assert "+updated notes" in git.diff("[notes].md", "HEAD")
+    assert "+updated other" not in git.diff("[notes].md", "HEAD")
+    assert "diff unavailable" in git.diff("[notes].md", "--stat")
+    assert "+updated notes" not in git.diff("[notes].md", "HEAD:README.md")

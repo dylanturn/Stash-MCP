@@ -37,7 +37,7 @@
 
 ## The UI
 
-Stash-MCP ships with a browser UI so humans can curate the same content their agents are reading. It uses the same filesystem as the MCP server — anything an agent writes shows up immediately, and anything you write is available to the agent on the next read.
+Stash-MCP ships with a browser UI so humans can curate the content their agents read. With Git tracking enabled, the UI shows agent edits when the owning session commits its transaction. With tracking disabled, agent edits appear as soon as they are written.
 
 <table>
   <tr>
@@ -263,13 +263,13 @@ environment:
 
 ### Git tracking
 
-Set `STASH_GIT_TRACKING=true` to enable git-aware features. The content directory must already be a git repository (contain a `.git` folder).
+Set `STASH_GIT_TRACKING=true` to enable Git-aware features. Point the content directory at the root of a Git working tree. Create an initial commit before starting the first transaction.
 
 What it enables:
 
 - Three additional MCP tools: `log_content`, `diff_content`, and `blame_content`
 - Search results enriched with `last_changed_at`, `changed_by`, and `commit_message`
-- All writes (when `STASH_READ_ONLY=false`) are automatically committed to the local git repo and gated behind transactions (see [Transactions](#transactions))
+- Writable MCP tools use session-owned [transactions](#transactions). The REST API and browser editor write directly to the served checkout.
 
 ```yaml
 environment:
@@ -309,16 +309,18 @@ environment:
 
 ### Transactions
 
-When `STASH_GIT_TRACKING=true` and `STASH_READ_ONLY=false`, all writes are gated behind transactions. A batch of related changes is committed to git as a single atomic unit.
+With `STASH_GIT_TRACKING=true` and `STASH_READ_ONLY=false`, set the content directory to the root of a Git checkout with an initial commit. A transaction starts a private checkout of the current commit in the server's temporary directory. Existing uncommitted edits in the served checkout stay there.
 
 Workflow:
 
-1. Call `start_content_transaction` — acquires an exclusive write lock and returns a transaction ID
-2. Perform any number of write calls (`create_content`, `upload_content`, `overwrite_content`, `edit_content`, `edit_content_batch`, `delete_content`, `move_content`, `move_content_directory`, `move_content_batch`) — all changes are staged
-3. Call `commit_content_transaction` with a commit message — commits all staged changes to git and releases the lock
-4. If something goes wrong, call `abort_content_transaction` — rolls back all staged changes and releases the lock
+1. Call `start_content_transaction` and keep the returned transaction ID.
+2. Use the usual content tools. Reads, uploads, edits, and moves in the owning MCP session use its draft. Other sessions, the browser, and semantic search continue to use the served content.
+3. Call `commit_content_transaction` with a message to publish the changed paths together. Stash checks the branch, the starting commit, and live edits to those paths. A conflict keeps the draft open so the owner can inspect or abort it. Unrelated staged, unstaged, and untracked files stay intact.
+4. To abandon the draft, call `abort_content_transaction`. An abort or inactivity timeout removes the private checkout, including new uploads.
 
-**Concurrency.** Only one transaction can be active at a time. A second agent attempting `start_content_transaction` waits up to `STASH_TRANSACTION_LOCK_WAIT` seconds for the lock. If the active transaction is not committed or aborted within `STASH_TRANSACTION_TIMEOUT` seconds, it is automatically aborted.
+When several Stash processes serve the same checkout, enable `STASH_GIT_TRACKING=true` on every process that needs consistent live reads, including read-only replicas. Each process needs read access to the publication state in the checkout's Git directory. If a read overlaps publication and could contain files from two revisions, Stash returns a retryable error. Repeat the read after publication finishes.
+
+**Concurrency and retries.** Each server process admits one draft at a time. Git publication, background pulls, and Stash's direct HTTP writes coordinate through a lock in the checkout's Git directory. An idle draft expires after `STASH_TRANSACTION_TIMEOUT` seconds. If a push fails after local publication, Stash returns the published commit SHA. Retrying commit from the same session with the transaction ID retries that push. After a forced process termination an administrator can remove the abandoned `stash-mcp-draft-*` directory from temporary storage once the owning process has exited.
 
 ### Mode matrix
 

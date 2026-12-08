@@ -108,7 +108,7 @@ async def test_resource_mime_types(mcp_server):
 async def test_resource_templates(mcp_server):
     """Test that resource template is registered."""
     templates = await mcp_server.get_resource_templates()
-    assert "stash://{path}" in templates
+    assert "stash://{path*}" in templates
 
 
 async def test_read_resource_via_template(mcp_server):
@@ -1118,26 +1118,11 @@ async def test_edit_content_batch_returns_per_file_results(mcp_server, temp_fs, 
 # --- Agent-guidance tests: error messages, schema descriptions, instructions ---
 
 
-class _StubGit:
-    """Minimal git backend stand-in for transaction-wrapped servers."""
-
-    def commit(self, message, author=None):
-        pass
-
-    def reset_hard(self):
-        pass
-
-    def push(self, remote, branch):
-        pass
-
-
 def _txn_server(tmpdir: Path):
-    """Create a transaction-gated MCP server over a temp filesystem."""
-    from stash_mcp.transactions import TransactionManager
+    from tests.test_transactions import _make_tm
 
-    git = _StubGit()
-    tm = TransactionManager(FileSystem(tmpdir), git)
-    return create_mcp_server(tm, git_backend=git)
+    tm, _ = _make_tm(tmpdir)
+    return create_mcp_server(tm, git_backend=tm.git)
 
 
 async def test_create_content_existing_file_error_names_real_tools(
@@ -2114,11 +2099,13 @@ async def test_tools_report_documents_the_link_scan_skipped(linked_fs, mock_cont
 
 
 async def test_link_tools_work_with_transactions(tmp_path, mock_context):
+    from stash_mcp.git_backend import GitBackend
+
     mcp = _txn_server(tmp_path)
     fs = FileSystem(tmp_path)
     fs.write_file("a.md", "# A")
     fs.write_file("b.md", "[a](a.md)")
-    mock_context.session_id = "session-1"
+    GitBackend(tmp_path).commit("Seed linked files")
     await (await mcp.get_tool("start_content_transaction")).run({})
     result = await (await mcp.get_tool("move_content")).run(
         {"source_path": "a.md", "dest_path": "moved/a.md"}
@@ -2128,7 +2115,165 @@ async def test_link_tools_work_with_transactions(tmp_path, mock_context):
         await (await mcp.get_tool("inspect_content_links")).run({"path": "moved/a.md"})
     )
     assert data["incoming"] == []
+    await (await mcp.get_tool("abort_content_transaction")).run({})
+    assert fs.file_exists("a.md")
 
 
 async def test_server_instructions_mention_link_tools(mcp_server):
     assert "inspect_content_links" in mcp_server.instructions
+
+
+async def test_git_tools_read_canonical_content_paths(tmp_path):
+    from fastmcp import Client
+
+    from stash_mcp.git_backend import GitBackend
+    from tests.test_transactions import _init_repo
+
+    _init_repo(tmp_path)
+    fs = FileSystem(tmp_path)
+    fs.write_file("guides/[v1].md", "initial\n")
+    backend = GitBackend(tmp_path)
+    backend.commit("Add versioned guide")
+    fs.write_file("guides/[v1].md", "updated\n")
+    (tmp_path / "guide.md").symlink_to("guides/[v1].md")
+    async with Client(create_mcp_server(fs, git_backend=backend)) as client:
+        history = await client.call_tool("log_content", {"path": "./guide.md"})
+        assert "Add versioned guide" in history.content[0].text
+        diff = await client.call_tool("diff_content", {"path": "/guide.md", "ref": "HEAD"})
+        assert "+updated" in diff.content[0].text
+        blame = await client.call_tool("blame_content", {"path": "guide.md"})
+        assert "updated" in blame.content[0].text
+
+
+async def test_public_mcp_batch_retries_if_git_publishes_between_files(tmp_path, monkeypatch):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+
+    from stash_mcp.git_backend import GitBackend
+    from stash_mcp.publication_guard import advance_generation
+    from tests.test_transactions import _init_repo
+
+    _init_repo(tmp_path)
+    fs = FileSystem(tmp_path)
+    fs.write_file("guide.md", "second file")
+    server = create_mcp_server(fs, git_backend=GitBackend(tmp_path))
+    read = fs.read_file
+
+    def read_during_publication(path):
+        if path == "guide.md":
+            advance_generation(tmp_path / ".git")
+        return read(path)
+
+    args = {"paths": ["README.md", "guide.md"]}
+    async with Client(server) as client:
+        with monkeypatch.context() as during:
+            during.setattr(fs, "read_file", read_during_publication)
+            with pytest.raises(ToolError, match="Retry the read"):
+                await client.call_tool("read_content_batch", args)
+        retried = await client.call_tool("read_content_batch", args)
+        assert [item["content"] for item in retried.data["results"]] == ["# Test\n", "second file"]
+
+
+async def test_two_http_sessions_see_only_their_own_draft(tmp_path, monkeypatch, event_listener):
+    import asyncio
+    import socket
+
+    import uvicorn
+    from fastmcp import Client
+    from mcp.shared.exceptions import McpError
+
+    from stash_mcp.config import Config
+    from stash_mcp.main import create_app
+    from tests.test_transactions import _init_repo
+
+    _init_repo(tmp_path)
+    monkeypatch.setattr(Config, "CONTENT_DIR", tmp_path)
+    monkeypatch.setattr(Config, "GIT_TRACKING", True)
+    monkeypatch.setattr(Config, "METRICS_ENABLED", False)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
+        server = uvicorn.Server(uvicorn.Config(create_app(), log_level="error", ws="none"))
+        serving = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(15):
+                while not server.started:
+                    if serving.done():
+                        await serving
+                    await asyncio.sleep(0.01)
+
+            async with Client(url) as owner, Client(url) as reader:
+                await owner.call_tool("start_content_transaction")
+                status = (await owner.call_tool("list_content_transactions")).data
+                tid = status["transaction_id"]
+                await owner.call_tool("create_content", {
+                    "path": "draft/README.md", "content": "# Private Guide\n[Home](../README.md)",
+                })
+                await owner.call_tool("overwrite_content", {
+                    "path": "README.md", "sha": _sha("# Test\n"), "content": "# Private Root",
+                })
+
+                private = {r.name: r.description for r in await owner.list_resources()}
+                public = {r.name: r.description for r in await reader.list_resources()}
+                assert private == {"README.md": "Private Root", "draft/README.md": "Private Guide"}
+                assert public == {"README.md": "Test"}
+                assert (await owner.read_resource("stash://draft/README.md"))[0].text.startswith(
+                    "# Private Guide"
+                )
+                assert (await reader.read_resource("stash://README.md"))[0].text == "# Test\n"
+                with pytest.raises(McpError):
+                    await reader.read_resource("stash://draft/README.md")
+                for client, count in ((owner, 1), (reader, 0)):
+                    links = await client.call_tool("inspect_content_links", {"path": "README.md"})
+                    assert links.data["incoming_count"] == count
+                for client, private_draft in ((owner, True), (reader, False)):
+                    batch = await client.call_tool(
+                        "read_content_batch", {"paths": ["README.md", "draft/README.md"]}
+                    )
+                    assert bool(batch.data["results"][1]["error"]) != private_draft
+                    diff = await client.call_tool(
+                        "diff_content", {"path": "/README.md", "ref": "HEAD"}
+                    )
+                    assert ("+# Private Root" in diff.content[0].text) == private_draft
+                assert (tmp_path / "README.md").read_text() == "# Test\n"
+                event_listener.assert_not_called()
+
+                await owner.call_tool("commit_content_transaction", {
+                    "transaction_id": tid, "message": "Publish guide",
+                })
+                assert {r.name for r in await reader.list_resources()} == private.keys()
+                assert (await reader.read_resource("stash://README.md"))[0].text == "# Private Root"
+                assert event_listener.call_count == 2
+                event_listener.assert_any_call("content_updated", "README.md")
+                event_listener.assert_any_call("content_created", "draft/README.md")
+        finally:
+            server.should_exit = True
+            await serving
+
+
+async def test_stdio_transaction_abort_keeps_public_tree_intact(tmp_path):
+    import sys
+
+    from fastmcp import Client
+    from fastmcp.client.transports import StdioTransport
+
+    from tests.test_transactions import _init_repo
+
+    _init_repo(tmp_path)
+    transport = StdioTransport(
+        command=sys.executable, args=["-m", "stash_mcp.server"],
+        cwd=str(Path(__file__).resolve().parents[1]), keep_alive=False,
+        env={"STASH_CONTENT_ROOT": str(tmp_path), "STASH_GIT_TRACKING": "true",
+             "STASH_METRICS_ENABLED": "false"},
+    )
+    async with Client(transport) as client:
+        await client.call_tool("start_content_transaction")
+        await client.call_tool("create_content", {"path": "note.md", "content": "draft"})
+        result = await client.call_tool("read_content", {"path": "note.md"})
+        assert result.data["content"] == "draft"
+        assert not (tmp_path / "note.md").exists()
+        await client.call_tool("abort_content_transaction")
+        assert not (tmp_path / "note.md").exists()
+        listed = await client.call_tool("list_content", {"recursive": True})
+        assert "note.md" not in listed.content[0].text

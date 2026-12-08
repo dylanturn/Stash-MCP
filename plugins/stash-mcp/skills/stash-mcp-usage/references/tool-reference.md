@@ -156,7 +156,7 @@ When git tracking is enabled and the server is not in read-only mode, **every wr
 
 > `TransactionError: No active transaction. Call start_content_transaction first.`
 
-Transactions provide a global write lock and atomic commit semantics.
+Each server process accepts one draft at a time. Publication coordinates across Stash processes serving the same Git checkout.
 
 When git tracking is **off**, writes go directly to disk and these transaction tools are not registered.
 
@@ -166,28 +166,28 @@ Check whether a transaction is currently active, which session owns it, and whet
 
 ### start_content_transaction()
 
-Acquire the global write lock. Only one transaction can be active at a time across all sessions. If another transaction is active, this call will wait (up to the configured timeout) or fail.
+Open a private draft of the currently published commit. The server process admits one draft at a time. If another session has a draft, this call waits up to the configured lock timeout.
 
 While a transaction is active:
 - Git sync is paused (no remote pulls)
 - All write operations are staged but not committed
-- Other sessions cannot start transactions
+- Other sessions on the same server process wait for the draft to close
 
-### commit_content_transaction(message, author?)
+### commit_content_transaction(message, author?, transaction_id?)
 
-Commit all staged changes as a single git commit. The `message` should be descriptive of what changed and why. Optional `author` parameter for attribution (format: `"Name <email>"`).
+Commit all draft changes together. Describe the changes in `message` and optionally supply an `author` in the form `"Name <email>"`. Pass the ID returned by `start_content_transaction` when retrying. A failed push can be retried from the owning session with the same ID.
 
 After commit:
 - The transaction lock is released
 - Git sync resumes (if enabled)
 - Changes are pushed to the remote (if git sync is enabled)
 
-### abort_content_transaction()
+### abort_content_transaction(transaction_id?)
 
-Discard all uncommitted changes via `git reset --hard HEAD` and release the transaction lock. Use this when:
+Discard the owning session's private draft, including new files and renamed copies, and release its transaction lock. Use this when:
 - Something went wrong mid-transaction
 - You discovered the planned changes are no longer needed
-- You're cleaning up an orphaned transaction from a previous session
+- Your session needs to restart its draft after a publication conflict
 
 ## Git History
 

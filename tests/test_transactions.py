@@ -9,8 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from stash_mcp.filesystem import FileSystem
-from stash_mcp.transactions import TransactionError, TransactionManager
-
+from stash_mcp.transactions import TransactionError, TransactionManager, session_key
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -238,6 +237,12 @@ class TestTransactionManagerWriteGating:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def owner_session(monkeypatch):
+    monkeypatch.setattr("stash_mcp.transactions._get_current_session_id", lambda: "session-1")
+
+
+@pytest.mark.usefixtures("owner_session")
 class TestTransactionManagerLifecycle:
     @pytest.mark.asyncio
     async def test_start_returns_uuid(self):
@@ -257,7 +262,8 @@ class TestTransactionManagerLifecycle:
             await tm.start_transaction("session-1", timeout=30, lock_wait=5)
             # Should not raise
             tm.write_file("new.txt", "hello")
-            assert fs.file_exists("new.txt")
+            assert tm.file_exists("new.txt")
+            assert not fs.file_exists("new.txt")
             await tm.abort_transaction("session-1")
 
     @pytest.mark.asyncio
@@ -359,6 +365,7 @@ class TestTransactionManagerLifecycle:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("owner_session")
 class TestTransactionManagerTimeout:
     @pytest.mark.asyncio
     async def test_transaction_auto_aborts_on_timeout(self):
@@ -497,9 +504,10 @@ class TestMCPTransactionTools:
             mcp, tm, fs = self._make_mcp(Path(tmpdir))
             fs.write_file("src.md", "body")
             fs.write_file("taken.md", "body")
+            tm.git.commit("Seed source and destination")
             ctx, token = self._mock_context()
             try:
-                await tm.start_transaction(str(id(ctx.session)), timeout=30, lock_wait=1)
+                await tm.start_transaction(session_key(ctx), timeout=30, lock_wait=1)
                 tool = await mcp.get_tool("move_content_batch")
                 with pytest.raises(ValueError, match="Destination already exists"):
                     await tool.run(
@@ -509,6 +517,7 @@ class TestMCPTransactionTools:
                 from fastmcp.server.context import _current_context
 
                 _current_context.reset(token)
+                await tm.close()
 
     @pytest.mark.asyncio
     async def test_transaction_tools_registered(self):
@@ -812,3 +821,170 @@ class TestListContentTransactionsTool:
                 mcp = create_mcp_server(fs, git_backend=git)
             tool_names = set((await mcp.get_tools()).keys())
             assert "list_content_transactions" not in tool_names
+
+
+@pytest.mark.asyncio
+async def test_private_files_are_visible_only_to_owner_and_abort_keeps_live_edits(tmp_path):
+    tm, live = _make_tm(tmp_path)
+    live.write_file("untracked.md", "outside the transaction")
+    live.write_file("README.md", "local worktree edit")
+    await tm.start_transaction("owner", 30, 1)
+    with patch("stash_mcp.transactions._get_current_session_id", return_value="owner"):
+        assert tm.read_file("README.md") == "# Test\n"
+        tm.move_file("README.md", "renamed.md")
+        tm.write_bytes("asset.bin", b"draft")
+        private_root = tm.content_dir
+        assert private_root != live.content_dir
+        assert tm.read_bytes("asset.bin") == b"draft"
+        assert "renamed.md" in tm.list_all_files()
+    for other in ("reader", None):
+        with patch("stash_mcp.transactions._get_current_session_id", return_value=other):
+            assert tm.content_dir == live.content_dir
+            assert tm.read_file("README.md") == "local worktree edit"
+            assert not tm.file_exists("asset.bin")
+            with pytest.raises(TransactionError):
+                tm.write_file("untitled.md", "wrong owner")
+    await tm.abort_transaction("owner")
+    assert not private_root.exists()
+    assert live.read_file("README.md") == "local worktree edit"
+    assert live.read_file("untracked.md") == "outside the transaction"
+    assert not live.file_exists("renamed.md")
+
+
+@pytest.mark.asyncio
+async def test_conflict_retains_draft_and_does_not_emit_changes(tmp_path):
+    tm, live = _make_tm(tmp_path)
+    published = MagicMock()
+    tm.set_publish_callback(published)
+    await tm.start_transaction("owner", 30, 1)
+    with patch("stash_mcp.transactions._get_current_session_id", return_value="owner"):
+        tm.write_file("README.md", "draft")
+        live.write_file("README.md", "committed by someone else")
+        tm.git.commit("External commit")
+        with pytest.raises(TransactionError, match="draft is still open"):
+            await tm.end_transaction("owner", "attempt")
+        assert tm.read_file("README.md") == "draft"
+    published.assert_not_called()
+    await tm.abort_transaction("owner")
+    assert live.read_file("README.md") == "committed by someone else"
+
+
+@pytest.mark.asyncio
+async def test_push_failure_and_delayed_retry_publish_only_once(tmp_path):
+    tm, live = _make_tm(tmp_path)
+    notify = AsyncMock()
+    tm.set_publish_callback(notify)
+    first = await tm.start_transaction("owner", 30, 1)
+    with patch("stash_mcp.transactions._get_current_session_id", return_value="owner"):
+        tm.write_file("new.md", "published once")
+    with patch.object(tm.git, "push_commit", side_effect=[RuntimeError("offline"), None]) as push:
+        with pytest.raises(TransactionError, match="Published commit .* locally. Push failed"):
+            await tm.end_transaction("owner", "commit", None, "origin", "main", first)
+        assert live.read_file("new.md") == "published once"
+        sha = await tm.end_transaction("owner", "retry", transaction_id=first)
+        assert push.call_args_list[0] == push.call_args_list[1]
+        assert push.call_args.args == ("origin", "main", sha)
+    notify.assert_awaited_once()
+    second = await tm.start_transaction("owner", 30, 1)
+    with patch("stash_mcp.transactions._get_current_session_id", return_value="owner"):
+        tm.write_file("later.md", "still a draft")
+    assert await tm.end_transaction("owner", "delayed retry", transaction_id=first) == sha
+    with pytest.raises(TransactionError):
+        await tm.abort_transaction("owner", transaction_id=first)
+    assert tm.get_transaction_status("owner")["transaction_id"] == second
+    assert not live.file_exists("later.md")
+    await tm.abort_transaction("owner", second)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_commit_keeps_exclusivity_and_joins_duplicate(tmp_path):
+    import threading
+
+    tm, live = _make_tm(tmp_path)
+    await tm.start_transaction("owner", 30, 1)
+    with patch("stash_mcp.transactions._get_current_session_id", return_value="owner"):
+        tm.write_file("new.md", "once")
+    started, proceed = threading.Event(), threading.Event()
+    publish = tm.git.publish_draft
+
+    def slow_publish(*args):
+        started.set()
+        assert proceed.wait(5)
+        return publish(*args)
+
+    with patch.object(tm.git, "publish_draft", side_effect=slow_publish) as observed:
+        caller = asyncio.create_task(tm.end_transaction("owner", "once"))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+            with patch("stash_mcp.transactions._get_current_session_id", return_value="owner"):
+                with pytest.raises(TransactionError):
+                    tm.write_file("late.md", "must be rejected during publication")
+            with pytest.raises(TransactionError, match="unavailable"):
+                await tm.start_transaction("another", 30, .01)
+            retry = asyncio.create_task(tm.end_transaction("owner", "duplicate"))
+            await asyncio.sleep(0)
+        finally:
+            proceed.set()
+        assert await retry == await tm.end_transaction("owner", "retry after publication")
+        observed.assert_called_once()
+    assert live.read_file("new.md") == "once"
+    assert not live.file_exists("late.md")
+
+
+@pytest.mark.asyncio
+async def test_pull_and_shutdown_wait_for_inflight_worker(tmp_path):
+    import threading
+
+    tm, _ = _make_tm(tmp_path)
+    started, proceed = threading.Event(), threading.Event()
+
+    def slow_pull(*_args):
+        started.set()
+        assert proceed.wait(5)
+        return "result"
+
+    with patch.object(tm.git, "pull", side_effect=slow_pull):
+        pulling = asyncio.create_task(tm.pull_if_idle("origin", "main", False))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            with pytest.raises(TransactionError, match="unavailable"):
+                await tm.start_transaction("owner", 30, .01)
+            pulling.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pulling
+            closing = asyncio.create_task(tm.close())
+            await asyncio.sleep(0)
+            assert not closing.done()
+        finally:
+            proceed.set()
+        await closing
+        with pytest.raises(TransactionError, match="shutting down"):
+            await tm.start_transaction("owner", 30, 1)
+
+
+@pytest.mark.asyncio
+async def test_close_only_removes_own_worktree(tmp_path):
+    from stash_mcp.git_backend import GitBackend
+
+    left, live = _make_tm(tmp_path)
+    right = TransactionManager(live, GitBackend(tmp_path))
+    await left.start_transaction("left", 30, 1)
+    await right.start_transaction("right", 30, 1)
+    try:
+        with patch("stash_mcp.transactions._get_current_session_id", return_value="left"):
+            left.write_file("left.md", "left")
+            first = left.content_dir
+        with patch("stash_mcp.transactions._get_current_session_id", return_value="right"):
+            right.write_file("right.md", "right")
+            second = right.content_dir
+        assert await left.pull_if_idle("origin", "main", False) is None
+        await left.close()
+        assert not first.exists()
+        assert (second / "right.md").read_text() == "right"
+        assert not live.file_exists("left.md")
+        assert not live.file_exists("right.md")
+    finally:
+        await right.close()

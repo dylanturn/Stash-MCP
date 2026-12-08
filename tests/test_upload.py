@@ -185,17 +185,19 @@ async def test_upload_not_registered_when_read_only(temp_fs, monkeypatch):
 async def test_upload_inside_transaction(mock_context):
     """Under a TransactionManager the write gate re-arms an asyncio timeout,
     so the write must run on the event loop rather than a worker thread."""
+    from stash_mcp.transactions import session_key
     from tests.test_transactions import _make_tm
 
     with TemporaryDirectory() as tmpdir:
         tm, fs = _make_tm(Path(tmpdir))
-        session_id = str(id(mock_context.session))
+        session_id = session_key(mock_context)
         await tm.start_transaction(session_id, timeout=30, lock_wait=5)
         try:
             args = {"path": "img.png", "data_base64": _b64(PNG_BYTES)}
             result = _data(await _upload(tm, args))
             assert result["created"] is True
-            assert fs.read_bytes("img.png") == PNG_BYTES
+            assert tm.read_bytes("img.png") == PNG_BYTES
+            assert not fs.file_exists("img.png")
         finally:
             await tm.abort_transaction(session_id)
 
