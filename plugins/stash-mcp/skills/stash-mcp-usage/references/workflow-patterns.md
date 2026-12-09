@@ -11,18 +11,18 @@ list_content(recursive=true)
   → map the full directory tree
   → identify candidate files by path and name
 
-inspect_content_structure_batch([candidate .md files])
+inspect_content_structure_batch(paths=candidate_markdown_paths)
   → understand document organization without reading content
   → decide which documents and sections are relevant
 
-search_content("natural language query about what you need")
+search_content(query="How does the release approval process work?")
   → find specific content by meaning
-  → use scores to prioritize: 0.65+ read first, 0.50-0.65 maybe, <0.50 skip
+  → use the server's noise-floor labels and read the most relevant sources
 
-read_content(path, max_lines=50)
+read_content(path=document_path, max_lines=50)
   → sample the most promising files before full reads
 
-read_content(path)
+read_content(path=document_path)
   → read only what you actually need
 ```
 
@@ -32,74 +32,61 @@ read_content(path)
 
 ## Pattern: Surgical Edit
 
-**When:** Modifying part of an existing document.
+**When:** Modifying part of an existing document. On a writable Git-tracked server, open or resume your own draft first. Keep the same MCP session for these calls.
 
 ```
-read_content(path)
-  → get current content + SHA
+read_content(path="docs/releases.md")
+  → keep the returned sha and check the text to replace
 
-edit_content(path, sha, edits=[
-  {"old_string": "exact text to find", "new_string": "replacement text"},
-  {"old_string": "another section", "new_string": "updated section"}
+edit_content(file_path="docs/releases.md", sha=current_sha, edits=[
+  {"old_string": "Release on Monday", "new_string": "Release on Tuesday"}
 ])
-  → apply targeted replacements
+  → keep new_sha for a follow-up edit to this file
 ```
 
-**Why:** `edit_content` only changes what you specify. Everything else in the file stays untouched. This is critical when working from partial context — you may not have the entire file in your working memory, and `overwrite_content` would silently drop anything you forgot.
-
-**Watch for:**
-- `old_string` must match exactly one occurrence (unless `replace_all: true`). If the string appears multiple times, provide more surrounding context to make it unique.
-- Edits are sequential — edit #2 sees the result of edit #1. Plan accordingly.
-- SHA mismatch means the file changed. Re-read, check the diff, then retry.
+Each `old_string` must match exactly once unless `replace_all` is true. Edits run in order. On a SHA mismatch, re-read the file in the same view and reassess the replacement. Commit the completed draft as shown below.
 
 ## Pattern: Transactional Write
 
-**When:** Every write, whenever git tracking is enabled — single edits, multi-file reorganizations, template-based creation, or any call to a mutating tool. The gated set is `create_content`, `overwrite_content`, `edit_content`, `edit_content_batch`, `delete_content`, `move_content`, `move_content_batch`, and `move_content_directory`. Any of these without an active transaction fails with:
-
-> `TransactionError: No active transaction. Call start_content_transaction first.`
+**When:** The server offers `start_content_transaction` and the task changes content. Read-only servers omit content writes. On writable servers without transaction tools, apply the edit directly.
 
 ```
-list_content_transactions()
-  → check for orphaned transactions
-  → if one exists and this session owns it: decide to commit or abort
-  → if one exists and another session owns it: wait or inform the user
-
 start_content_transaction()
-  → acquire the global write lock
+  → save the UUID from the confirmation as transaction_id
 
-[... one or more write operations (create/overwrite/edit/delete/move, including batch variants) ...]
+read_content(path="docs/releases.md")
+  → use the draft’s current sha when editing an existing text file
 
-commit_content_transaction(message="descriptive message about what changed and why")
-  → atomic commit of all changes
+edit_content(file_path="docs/releases.md", sha=current_sha, edits=[
+  {"old_string": "Release on Monday", "new_string": "Release on Tuesday"}
+])
+
+commit_content_transaction(message="Move the weekly release to Tuesday", transaction_id=transaction_id)
 ```
 
-**Why:** With git tracking on, every write is wrapped in a transaction so each change becomes a clean git commit with attribution. Batching multiple operations into one transaction yields one atomic commit instead of many — useful for reorganizations and template-based creation where a half-applied set of changes would leave the store inconsistent.
-
-**Watch for:**
-- Always check for orphans first. A crashed session may have left a lock open.
-- Keep transactions short — they hold a global lock that blocks other writers.
-- If something goes wrong mid-transaction, call `abort_content_transaction()` to roll back cleanly.
-- The commit message should explain *why* the changes were made, not just *what* changed.
+- If you are resuming an interrupted workflow, `list_content_transactions()` reports the current server process’s active draft and whether this session owns it. A competing start waits up to the configured lock wait. Other sessions can keep reading live content. Idle drafts expire.
+- The owner can review draft files, links and literal search results before publication. Semantic search and Git log use published content.
+- If a commit fails with the draft still open, inspect it. If the live branch or its HEAD changed, preserve your intended edits, call `abort_content_transaction(transaction_id=transaction_id)`, then open a fresh draft and reapply them against new file SHAs.
+- If the server reports local publication followed by a push failure, retry the same commit call in the original session before opening another draft. The receipt identifies the already-published Git SHA.
 
 ## Pattern: Conflict Resolution via History
 
 **When:** Documents contradict each other. Content seems stale. Need to understand the evolution of a decision.
 
 ```
-log_content(path)
+log_content(path=document_path)
   → when was this last changed? by whom?
   → compare modification dates between contradicting documents
 
-diff_content(path, ref="HEAD~3")
-  → what changed in recent commits?
-  → was there a deliberate update or just formatting?
+diff_content(path=document_path, ref="HEAD~3")
+  → compare the current working file with the commit three parents back
 
-blame_content(path, start_line=X, end_line=Y)
+blame_content(path=document_path, start_line=10, end_line=18)
   → who wrote this specific section and when?
   → is it from the same era as the rest of the document?
 ```
 
-**Why:** The most recently modified document typically reflects current thinking. Blame helps distinguish between a section that was deliberately updated as part of a decision and one that's been untouched since the initial draft.
+Compare the change descriptions with the passages in question. A formatting-only commit can make an older decision look recent. With a draft open, Git log still shows published history, while diff and blame inspect the owner’s working copy.
 
 **Watch for:** Git history tools are only available when git tracking is enabled. Check the tool list before planning a workflow that depends on them.
 
@@ -108,33 +95,34 @@ blame_content(path, start_line=X, end_line=Y)
 **When:** First time working with a Stash-MCP content store in a session.
 
 ```
-read_content(".stash/SKILL.md")
-  → load deployment-specific conventions
-  → (the SessionStart hook handles this automatically)
+read_content(path=".stash/SKILL.md")
+  → read local conventions when available
 
 list_content(recursive=true)
   → orient to the content store layout
 
-inspect_content_structure_batch([top-level .md files])
+inspect_content_structure_batch(paths=top_level_markdown_paths)
   → understand document organization at a glance
 ```
 
-**Why:** Establishes situational awareness before doing any work. The deployment-specific skill tells you about directory conventions, templates, and naming patterns that are unique to this content store.
+The plugin's session-start hook reminds Claude to read the optional guide. The MCP call reads it. If the file is absent, use the packaged skill and the server's advertised tools.
 
 ## Pattern: Template-Based Creation
 
-**When:** Creating a new document that should follow an established format.
+**When:** Creating a new document that should follow an established format. Omit the start and commit calls when transaction tools are absent on a writable server.
 
 ```
-list_content("_templates")
+start_content_transaction()
+  → save the UUID as transaction_id on a writable Git-tracked server
+
+list_content(path="_templates")
   → find available templates (if the store uses a templates directory)
 
-read_content("_templates/appropriate-template.md")
+read_content(path="_templates/appropriate-template.md")
   → get the template content + understand required sections
 
-start_content_transaction()
-create_content("target/path/new-document.md", filled_template_content)
-commit_content_transaction(message="Create new document from template")
+create_content(path="target/path/new-document.md", content=filled_template_content)
+commit_content_transaction(message="Create the release checklist from the template", transaction_id=transaction_id)
 ```
 
 **Why:** Templates enforce consistency across documents. Using the store's own templates (rather than inventing a format) means the new document fits with existing conventions.
@@ -143,35 +131,42 @@ commit_content_transaction(message="Create new document from template")
 
 ## Pattern: Large-Scale Reorganization
 
-**When:** Moving many files, restructuring directories, renaming conventions.
+**When:** Moving files and updating references together on a writable Git-tracked server.
 
 ```
-list_content(recursive=true)
-  → understand current structure
-
-list_content_transactions()
-  → ensure no active transaction
-
 start_content_transaction()
+  → save the UUID as transaction_id
 
-move_content_directory("old/path", "new/path")
-  → move entire subtrees
+list_content(recursive=true)
+  → inspect the draft's current paths
 
-move_content_batch([
+move_content_directory(source_path="old/path", dest_path="new/path")
+move_content_batch(moves=[
   {"source_path": "file1.md", "dest_path": "new-location/file1.md"},
   {"source_path": "file2.md", "dest_path": "new-location/file2.md"}
 ])
-  → move individual files that don't fit the directory move
+  → collect broken_links from both responses
 
-edit_content_batch([... update internal cross-references ...])
-  → fix any links or references that point to old paths
+read_content_batch(paths=referring_files)
+  → read up to 10 distinct referring files in the draft and collect each file's sha
 
-commit_content_transaction(message="Reorganize: describe the new structure and why")
+edit_content_batch(edit_operations=[
+  {"file_path": "docs/index.md", "sha": index_sha, "edits": [
+    {"old_string": "../file1.md", "new_string": "../new-location/file1.md"},
+    {"old_string": "../file2.md", "new_string": "../new-location/file2.md"}
+  ]}
+])
+  → group replacements by file, with up to 10 distinct files per batch
+
+commit_content_transaction(message="Move release documents and update their links", transaction_id=transaction_id)
 ```
 
-**Why:** Reorganizations touch many files and are easy to get wrong. The transaction ensures either the entire reorganization succeeds or nothing changes. Updating cross-references in the same transaction keeps everything consistent.
+Use each report's `file` to find the referring document, then read the original link spelling and compute its new destination relative to that document. Review the resulting links inside the draft before publishing.
 
 **Watch for:**
 - `move_content_directory` requires the destination not to exist
-- After moves, internal links and references may break — scan for and fix these
+- Moves do not rewrite links. Each move tool reports the links it broke (`broken_links`, or lines in `move_content`'s confirmation) — start by fixing those
+- A `complete` link check covers discoverable, supported documents. A directory move can also move files excluded by content patterns, so account for references to those files separately. `partial` names missed documents under `unscanned_files`. For `unavailable`, use `find_content(pattern="file1.md")` to locate mentions in discoverable text and inspect known referring files directly.
+- To check what depends on a file before moving or deleting it, call `inspect_content_links(path=document_path)`
+- `broken_links` covers markdown/HTML links, images, and `stash-embed` sources; plain-text mentions of a path (prose, code samples, YAML) are not tracked — run `find_content` for the old file name as well when a rename matters
 - Large reorganizations deserve a descriptive commit message explaining the rationale

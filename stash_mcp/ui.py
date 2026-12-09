@@ -1,16 +1,17 @@
 """Content browser & editor UI with three-panel layout."""
 
 import asyncio
-import base64
 import csv
 import functools
+import hashlib
 import html
 import io
 import json as _json
 import logging
 import posixpath
 import re
-from datetime import UTC, datetime
+import secrets
+from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
@@ -18,10 +19,14 @@ import markdown as md
 import yaml as _yaml
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from pydantic import BaseModel, Field
 
+from .document_previews import clean_markdown, html_preview
 from .events import CONTENT_CREATED, CONTENT_DELETED, CONTENT_MOVED, CONTENT_UPDATED, emit
 from .filesystem import FileNotFoundError as FSFileNotFoundError
 from .filesystem import FileSystem, InvalidPathError
+from .http_writes import guard_content_writes
+from .links import EMBED, Backlink, LinkIndex, resolve_embed_src
 from .mcp_server import MIME_TYPES
 
 _STATIC_DIR = Path(__file__).parent / "static"
@@ -226,6 +231,14 @@ _ICONS = {
         'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
         'stroke-linejoin="round"><path d="M12 3v18"/><rect width="18" height="18" '
         'x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M3 15h18"/></svg>'
+    ),
+    "waypoints": (
+        '<svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="2" stroke-linecap="round" '
+        'stroke-linejoin="round"><circle cx="12" cy="4.5" r="2.5"/>'
+        '<path d="m10.2 6.3-3.9 3.9"/><circle cx="4.5" cy="12" r="2.5"/>'
+        '<path d="M7 12h10"/><circle cx="19.5" cy="12" r="2.5"/>'
+        '<path d="m13.8 17.7 3.9-3.9"/><circle cx="12" cy="19.5" r="2.5"/></svg>'
     ),
 }
 
@@ -573,32 +586,6 @@ def _embed_error(message: str) -> str:
     return f'<div class="error-msg">Embed error: {html.escape(message)}</div>'
 
 
-def _resolve_embed_src(src: str, base_dir: str) -> str:
-    """Resolve an embed `src` to a content-store-relative path.
-
-    Absolute (`/specs/api.json`) is rooted at the content store; otherwise the
-    src is interpreted relative to the embedding document's directory.
-
-    The result is normalized (`.`/`..` segments collapsed) so downstream
-    consumers — `filesystem.read_file`, embed-error messages, and the URL
-    rewriter that uses the parent dir to anchor relative `<img>`/`<a>`
-    targets — get a clean path. A `src` that escapes the content root with
-    leading `..` segments still yields a path starting with `..`, which the
-    filesystem layer rejects with `InvalidPathError`; the caller catches that
-    and produces a dedicated embed error.
-    """
-    if src.startswith("/"):
-        joined = src.lstrip("/")
-    elif base_dir:
-        joined = str(PurePosixPath(base_dir) / src)
-    else:
-        joined = src
-    normalized = posixpath.normpath(joined) if joined else ""
-    # normpath("") -> "." — collapse that to "" so callers see "no path"
-    # consistently when the input was empty.
-    return "" if normalized == "." else normalized
-
-
 def _filter_openapi_spec(
     spec: dict,
     *,
@@ -706,317 +693,6 @@ def _render_openapi_embed(raw: str, src: str, suffix: str, config: dict) -> str:
     return f'<div class="embedded-openapi">{center_html}</div>'
 
 
-# Matches `body`, `html`, or `:root` when they appear at the start of a CSS
-# selector (start of file, after `}`, or after `,`) and are followed by a token
-# that ends a selector or starts a compound (whitespace, `{`, `,`, `.`, `#`,
-# `:`, `[`, `>`, `~`, `+`). Captures the preceding boundary and any whitespace
-# so they can be re-emitted unchanged.
-_ROOT_SELECTOR_RE = re.compile(
-    r"(^|[\},])(\s*)(?:body|html|:root)(?=[\s\.\#\:\[\>\~\+\,\{]|$)"
-)
-
-# Matches a non-@-rule selector list that ends in `{`. The boundary captures
-# either start-of-file or the closing of the previous block, so we can prepend
-# `:scope ` to every selector inside an `@scope` block. The `[^@\}\{]+?`
-# excludes `@` so we don't try to rewrite `@media` / `@supports` / etc. preludes
-# — their inner rules are matched in subsequent iterations.
-_RULE_HEAD_RE = re.compile(r"(^|[\}\{])([^@\}\{]+?)\{", re.MULTILINE)
-
-# Matches the `@keyframes <name>` (or vendor-prefixed) start of a keyframes
-# at-rule. Keyframes step lists (`0% { ... }`, `from { ... }`, `to { ... }`)
-# are NOT selectors and must not be prefixed with `:scope` — doing so produces
-# invalid CSS and silently breaks animations. We extract the whole keyframes
-# block by tracking brace depth, then splice it back unchanged after scoping.
-_KEYFRAMES_START_RE = re.compile(
-    r"@(?:-webkit-|-moz-|-o-|-ms-)?keyframes\b", re.IGNORECASE,
-)
-
-
-def _extract_keyframes(css: str) -> tuple[str, dict[str, str]]:
-    """Replace each `@keyframes` block with a placeholder. Returns the
-    placeholder-substituted CSS and a mapping of placeholders to original
-    block text.
-
-    The placeholder is itself an empty at-rule (`@stash-kf-N{}`) so that the
-    later selector-rewriting pass ignores it (`_RULE_HEAD_RE` skips selector
-    portions that contain `@`) and treats the trailing `}` as a clean boundary
-    before the next real rule.
-    """
-    placeholders: dict[str, str] = {}
-    out: list[str] = []
-    i = 0
-    while i < len(css):
-        m = _KEYFRAMES_START_RE.search(css, i)
-        if not m:
-            out.append(css[i:])
-            break
-        out.append(css[i:m.start()])
-        # Find the opening brace; if none, give up and emit verbatim.
-        brace = css.find("{", m.end())
-        if brace < 0:
-            out.append(css[m.start():])
-            break
-        depth = 1
-        j = brace + 1
-        while j < len(css) and depth > 0:
-            ch = css[j]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-            j += 1
-        token = f"@stash-kf-{len(placeholders)}{{}}"
-        placeholders[token] = css[m.start():j]
-        out.append(token)
-        i = j
-    return "".join(out), placeholders
-
-
-def _split_top_level_commas(s: str) -> list[str]:
-    """Split `s` on commas that sit at the top level — outside parentheses,
-    square brackets, and quoted strings.
-
-    Needed for CSS selector lists: `:is(h1, h2, h3) { ... }` is a single
-    selector, but a naive `s.split(",")` would shred it into three nonsense
-    fragments (`:is(h1`, `h2`, `h3)`). Functional pseudo-classes like
-    `:is()`, `:not()`, `:where()`, `:has()`, and `:nth-child(2n+1 of ...)`
-    all rely on this behavior, and attribute selectors like `[data-x=","]`
-    can carry a literal comma inside brackets/strings too.
-    """
-    parts: list[str] = []
-    buf: list[str] = []
-    paren = 0
-    bracket = 0
-    in_string: str | None = None
-    i = 0
-    while i < len(s):
-        ch = s[i]
-        if in_string is not None:
-            buf.append(ch)
-            if ch == "\\" and i + 1 < len(s):
-                # Pass through escape sequence atomically so an escaped quote
-                # doesn't end the string.
-                buf.append(s[i + 1])
-                i += 2
-                continue
-            if ch == in_string:
-                in_string = None
-            i += 1
-            continue
-        if ch in ('"', "'"):
-            in_string = ch
-            buf.append(ch)
-        elif ch == "(":
-            paren += 1
-            buf.append(ch)
-        elif ch == ")":
-            if paren > 0:
-                paren -= 1
-            buf.append(ch)
-        elif ch == "[":
-            bracket += 1
-            buf.append(ch)
-        elif ch == "]":
-            if bracket > 0:
-                bracket -= 1
-            buf.append(ch)
-        elif ch == "," and paren == 0 and bracket == 0:
-            parts.append("".join(buf))
-            buf = []
-        else:
-            buf.append(ch)
-        i += 1
-    parts.append("".join(buf))
-    return parts
-
-
-def _scope_css_selectors(css: str) -> str:
-    """Rewrite every non-@-rule selector in `css` so it gains class-level
-    specificity inside the embed's `@scope (.embed-xxx)` block.
-
-    1. Leading `body` / `html` / `:root` tokens are rewritten to `:scope`.
-    2. Other selectors are prefixed with `:scope ` (descendant combinator) so
-       e.g. `h2 { ... }` becomes `:scope h2 { ... }`. Without this boost the
-       host's `.markdown-body h2 { color: ... }` (specificity 0,1,1) beats the
-       source's naked `h2 { ... }` (0,0,1) and headings render in the host's
-       color instead of the source's.
-
-    `@keyframes` blocks are extracted first and spliced back unchanged so we
-    don't try to rewrite their step lists (`0%`, `from`, `to`) as selectors.
-    Selector lists are split with `_split_top_level_commas` so commas inside
-    `:is(...)` / `:not(...)` / attribute selectors don't shred a functional
-    pseudo-class into garbage.
-    """
-    css, keyframes = _extract_keyframes(css)
-
-    def _rewrite(match: re.Match) -> str:
-        boundary = match.group(1)
-        selectors = match.group(2)
-        if not selectors.strip():
-            return match.group(0)
-        parts: list[str] = []
-        for raw in _split_top_level_commas(selectors):
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            stripped = _ROOT_SELECTOR_RE.sub(r":scope", stripped)
-            if not stripped.startswith(":scope"):
-                stripped = f":scope {stripped}"
-            parts.append(stripped)
-        return f"{boundary}{', '.join(parts)} {{"
-
-    rewritten = _RULE_HEAD_RE.sub(_rewrite, css)
-    for token, block in keyframes.items():
-        rewritten = rewritten.replace(token, block)
-    return rewritten
-
-
-# Defensive reset injected into every styled HTML embed. Each `:scope <el>`
-# selector has specificity (0,1,1) — ties with host rules like
-# `.markdown-body th { background: #272738 }` and wins by source order, so
-# host CSS doesn't leak into elements the source didn't explicitly style.
-#
-# `all: revert` resets every property of the matched elements to what the
-# user-agent stylesheet would set, ignoring all author styles from earlier in
-# the cascade (i.e., the host). Source rules with the same selector come
-# *after* this reset in the same author origin, so they win on source order
-# and the source's intended styling lands on top. Source class/id rules
-# (specificity 0,2,0+) beat the reset outright. Anything the source doesn't
-# style falls back to UA defaults (transparent bg, browser-default fonts and
-# borders) — i.e., the embed renders like a standalone HTML page.
-_EMBED_HOST_STYLE_RESET = (
-    ":scope h1, :scope h2, :scope h3, :scope h4, :scope h5, :scope h6, "
-    ":scope p, :scope a, :scope li, :scope ul, :scope ol, :scope dl, "
-    ":scope dt, :scope dd, :scope table, :scope thead, :scope tbody, "
-    ":scope tr, :scope th, :scope td, :scope caption, "
-    ":scope blockquote, :scope figure, :scope figcaption, "
-    ":scope code, :scope pre, :scope kbd, :scope samp, :scope var, "
-    ":scope strong, :scope em, :scope b, :scope i, :scope u, :scope s, "
-    ":scope small, :scope mark, :scope label, :scope hr "
-    "{ all: revert; }\n"
-)
-
-
-def _sanitize_embed_dom(soup) -> None:
-    """In-place: strip scripts and inline event handlers from an embed tree.
-
-    Standalone `.html` files render in a sandboxed iframe (see the
-    `serve_browse` route). Embedded fragments, however, are injected directly
-    into the host document — they share the UI page's origin and have access
-    to its DOM. To keep embed semantics closer to the sandboxed view (and to
-    defend against accidentally executing scripts from un-vetted HTML in the
-    content store), we remove:
-
-      - `<script>` elements
-      - Any `on*` event-handler attribute (onclick, onerror, etc.)
-      - `href`/`src`/`xlink:href`/`action` values that use the `javascript:`
-        scheme
-
-    Styles are intentionally kept — they're already isolated via `@scope`.
-    """
-    for tag in list(soup.find_all("script")):
-        tag.decompose()
-    for tag in soup.find_all(True):
-        # Iterate over a snapshot of attr keys; we mutate the dict in-place.
-        for attr in list(tag.attrs.keys()):
-            if attr.lower().startswith("on"):
-                del tag.attrs[attr]
-            elif attr.lower() in ("href", "src", "xlink:href", "action", "formaction"):
-                value = tag.attrs[attr]
-                if isinstance(value, list):
-                    value = " ".join(value)
-                if isinstance(value, str) and value.strip().lower().startswith("javascript:"):
-                    del tag.attrs[attr]
-
-
-def _rewrite_embed_relative_urls(html_str: str, embed_dir: str) -> str:
-    """Rewrite relative `src`/`href` in an embed fragment to absolute
-    `/ui/raw/...` paths anchored at the embed source's directory.
-
-    The host markdown's `_rewrite_relative_urls` runs once over the final
-    rendered document, but it uses the *embedding markdown's* base_dir — so
-    relative URLs inside an embed (e.g. `images/foo.png` inside
-    `reports/q2.html`) would resolve under the markdown's folder instead of
-    the HTML source's folder. Rewriting here, before insertion, turns them
-    into absolute paths that the later pass leaves alone.
-    """
-    if not embed_dir or embed_dir == ".":
-        # Source sits at the content root; relatives already resolve correctly
-        # via the later pass with base_dir="".
-        return _rewrite_relative_urls(html_str, "")
-    return _rewrite_relative_urls(html_str, embed_dir)
-
-
-def _render_html_embed(raw: str, src: str, embed_dir: str, config: dict) -> str:
-    """Render an HTML fragment for inline embedding.
-
-    With `selector:`, returns the matched subtree(s). Without, returns the
-    document `<body>` (or the whole tree if no body element).
-
-    `<style>` blocks from the source are extracted and re-emitted scoped to a
-    per-embed CSS `@scope` rule, so the source's styling applies to its own
-    fragment without leaking into the host document. A short hash of
-    (src, selector) keys the scope class so multiple embeds from different
-    sources don't collide on shared selectors like `section { ... }`.
-
-    Scripts and event-handler attributes are stripped (see
-    `_sanitize_embed_dom`), and relative URLs are rewritten relative to the
-    source's directory (`embed_dir`).
-    """
-    import hashlib
-
-    from bs4 import BeautifulSoup
-
-    selector = config.get("selector")
-    if selector is not None and not isinstance(selector, str):
-        return _embed_error("'selector' must be a string")
-
-    try:
-        soup = BeautifulSoup(raw, "html.parser")
-    except Exception as exc:
-        return _embed_error(f"failed to parse '{src}': {exc}")
-
-    style_blocks = soup.find_all("style")
-    combined_css = "\n".join(str(s.string or "") for s in style_blocks).strip()
-    for s in style_blocks:
-        s.decompose()
-
-    _sanitize_embed_dom(soup)
-
-    # Always emit the reset — even when the source has no <style> block at
-    # all. Without this, sources like a bare `<div>...<code>...</code></div>`
-    # would still have host markdown rules (e.g. `.markdown-body code
-    # { background: #181825 }`) leak through. Source CSS, if present, gets
-    # the `:scope ` specificity boost so it beats host rules too. See
-    # _scope_css_selectors() for the why.
-    if combined_css:
-        combined_css = _scope_css_selectors(combined_css)
-    combined_css = _EMBED_HOST_STYLE_RESET + combined_css
-
-    if selector:
-        try:
-            matches = soup.select(selector)
-        except Exception as exc:
-            return _embed_error(f"invalid selector '{selector}': {exc}")
-        if not matches:
-            return _embed_error(f"no elements in '{src}' matched selector '{selector}'")
-        fragment = "".join(str(m) for m in matches)
-    else:
-        body = soup.body
-        fragment = body.decode_contents() if body else str(soup)
-
-    fragment = _rewrite_embed_relative_urls(fragment, embed_dir)
-
-    digest = hashlib.sha256(f"{src}|{selector or ''}".encode()).hexdigest()[:10]
-    scope_class = f"embed-{digest}"
-
-    style_html = ""
-    if combined_css:
-        style_html = f"<style>@scope (.{scope_class}) {{\n{combined_css}\n}}</style>"
-
-    return f'{style_html}<div class="embedded-html {scope_class}">{fragment}</div>'
-
-
 def _make_embed_replacer(filesystem: "FileSystem | None", base_dir: str):
     """Build a fenced-block replacer that resolves ```stash-embed blocks.
 
@@ -1039,8 +715,16 @@ def _make_embed_replacer(filesystem: "FileSystem | None", base_dir: str):
         if filesystem is None:
             return _embed_error(f"cannot resolve '{src}': no filesystem in context")
 
-        resolved = _resolve_embed_src(src, base_dir)
+        resolved = resolve_embed_src(src, base_dir)
         try:
+            canonical = filesystem._resolve_path(resolved).relative_to(filesystem.content_dir)
+            components = (*PurePosixPath(resolved).parts, *canonical.parts)
+            if (
+                any(part.startswith(".") for part in components)
+                or not filesystem._matches_patterns(resolved)
+                or not filesystem._matches_patterns(canonical.as_posix())
+            ):
+                return _embed_error(f"source not available: {src}")
             raw = filesystem.read_file(resolved)
         except (FileNotFoundError, FSFileNotFoundError):
             return _embed_error(f"source not found: {src}")
@@ -1067,13 +751,13 @@ def _make_embed_replacer(filesystem: "FileSystem | None", base_dir: str):
         if embed_type == "openapi":
             return _render_openapi_embed(raw, src, suffix, config)
         if embed_type == "html":
-            # The embed source's parent dir — used to resolve relative URLs
-            # inside the fragment so e.g. `<img src="images/foo.png">` in
-            # `reports/q2.html` resolves under `reports/`, not the embedding
-            # markdown's folder.
-            parent = PurePosixPath(resolved).parent
-            embed_dir = "" if str(parent) in ("", ".") else str(parent)
-            return _render_html_embed(raw, src, embed_dir, config)
+            selector = config.get("selector")
+            if selector is not None and not isinstance(selector, str):
+                return _embed_error("'selector' must be a string")
+            try:
+                return html_preview(raw, resolved, filesystem, selector)
+            except (ValueError, SyntaxError) as exc:
+                return _embed_error(str(exc))
         return _embed_error(f"unknown embed type '{embed_type}' (supported: openapi, html)")
 
     return _replace
@@ -1083,58 +767,35 @@ def _render_markdown(
     content: str,
     filesystem: "FileSystem | None" = None,
     base_dir: str = "",
+    document_path: str | None = None,
 ) -> tuple[str, str]:
-    """Render markdown to HTML with extensions. Returns (html, toc_html).
+    """Sanitize Markdown and TOC while preserving server-rendered fences as separate blocks."""
+    slots: dict[str, str] = {}
 
-    Raw HTML in markdown is passed through by design — Stash-MCP stores
-    user-controlled content (personal knowledge base), so constructs like
-    <details>, <img>, and <div> in markdown files are intentionally supported.
-    Do not expose the UI to untrusted third-party content.
-    """
+    def trusted_block(markup: str) -> str:
+        key = secrets.token_hex(16)
+        slots[key] = markup
+        return f'\n\n<div data-stash-slot="{key}"></div>\n\n'
+
     if filesystem is not None:
-        content = _EMBED_FENCE_RE.sub(_make_embed_replacer(filesystem, base_dir), content)
-    content = _CSV_FENCE_RE.sub(_csv_fence_replace, content)
-    converter = md.Markdown(extensions=[
-        "fenced_code",
-        "tables",
-        "nl2br",
-        "toc",
-        "sane_lists",
-        "smarty",
-    ])
-    rendered = converter.convert(content)
-    return rendered, getattr(converter, "toc", "")
+        render_embed = _make_embed_replacer(filesystem, base_dir)
+        content = _EMBED_FENCE_RE.sub(lambda m: trusted_block(render_embed(m)), content)
 
+    def csv_block(match: re.Match) -> str:
+        table = _csv_fence_replace(match)
+        return trusted_block(table) if table != match.group(0) else table
 
-_RELATIVE_URL_RE = re.compile(
-    r'(<(?:img|source|video|audio|iframe)\b[^>]*?\b(?:src)='
-    r'["\'])(?!https?://|data:|/|#)'
-    r'|'
-    r'(<a\b[^>]*?\bhref='
-    r'["\'])(?!https?://|mailto:|data:|/|#)',
-    re.IGNORECASE,
-)
-
-
-def _rewrite_relative_urls(html_str: str, base_dir: str) -> str:
-    """Rewrite relative src/href in rendered HTML to /ui/raw/ or /ui/browse/ paths."""
-    from urllib.parse import quote
-    safe_dir = quote(base_dir, safe="/")
-    if not base_dir:
-        raw_prefix = "/ui/raw/"
-        browse_prefix = "/ui/browse/"
-    else:
-        raw_prefix = f"/ui/raw/{html.escape(safe_dir)}/"
-        browse_prefix = f"/ui/browse/{html.escape(safe_dir)}/"
-
-    def _replace(m: re.Match) -> str:
-        tag_img = m.group(1)
-        tag_a = m.group(2)
-        if tag_img:
-            return tag_img + raw_prefix
-        return tag_a + browse_prefix
-
-    return _RELATIVE_URL_RE.sub(_replace, html_str)
+    content = _CSV_FENCE_RE.sub(csv_block, content)
+    converter = md.Markdown(
+        extensions=["fenced_code", "tables", "nl2br", "toc", "sane_lists", "smarty"]
+    )
+    rendered = clean_markdown(
+        converter.convert(content), base_dir, slots=slots, document_path=document_path
+    )
+    toc = clean_markdown(
+        getattr(converter, "toc", ""), base_dir, toc=True, document_path=document_path
+    )
+    return rendered, toc
 
 
 def _render_csv(content: str, suffix: str) -> tuple[str, str]:
@@ -1176,6 +837,111 @@ def _render_csv(content: str, suffix: str) -> tuple[str, str]:
         f"{stats}</div>"
     )
     return center, ""
+
+
+def _backlinks_html(path: str, backlinks: list[Backlink]) -> str:
+    """Build the collapsible "Referenced By" section of the right panel.
+
+    Open by default when there is something to show. The reader's choice to
+    collapse it is remembered across pages, since every navigation is a full
+    page load; the inline script applies it before first paint.
+    """
+    if backlinks:
+        items = []
+        for link in backlinks:
+            name = PurePosixPath(link.path).name
+            href = html.escape(quote(link.path, safe="/"))
+            kind = '<span class="backlink-kind">embed</span>' if link.kind == EMBED else ""
+            items.append(
+                f'<li><a class="backlink" href="/ui/browse/{href}" '
+                f'title="{html.escape(link.path)}">{_file_icon(name)}'
+                '<span class="backlink-text">'
+                f'<span class="backlink-title">{html.escape(link.title or name)}</span>'
+                f'<span class="backlink-path">{html.escape(link.path)}</span>'
+                f'</span>{kind}</a></li>'
+            )
+        body = f'<ul class="backlinks-list">{"".join(items)}</ul>'
+    else:
+        body = '<div class="backlinks-empty">No other pages reference this one.</div>'
+    body += (
+        f'<a class="backlinks-map" href="/ui/map?focus={html.escape(quote(path, safe="/"))}">'
+        f'{_icon("waypoints")} Show in document map</a>'
+    )
+    open_attr = " open" if backlinks else ""
+    return (
+        '<div class="right-meta-accordion">'
+        f'<details class="meta-accordion" id="backlinks"{open_attr}>'
+        '<summary class="meta-accordion-header"><span class="backlinks-heading">Referenced By'
+        f'<span class="backlinks-count">{len(backlinks)}</span></span>'
+        f'{_icon("chevron-right")}</summary>'
+        f'<div class="meta-accordion-body backlinks-body">{body}</div>'
+        '</details>'
+        '<script>(function(){var d=document.getElementById("backlinks");'
+        'var k="stash_backlinks_collapsed";'
+        'try{if(localStorage.getItem(k)==="1")d.open=false;}catch(e){}'
+        'd.querySelector("summary").addEventListener("click",function(){'
+        'try{localStorage.setItem(k,d.open?"1":"0");}catch(e){}});})();</script>'
+        '</div>'
+    )
+
+
+def _map_list_html(nodes: list[dict], edges: list[dict]) -> str:
+    """Render the link graph as a nested list: each page, what it links to,
+    and what links to it.
+
+    The map itself is a canvas, which assistive technology cannot read into.
+    This is the same information as ordinary links, reachable by keyboard
+    and screen reader, and it still works if the map script does not run.
+    """
+    titles = {node["path"]: node["title"] for node in nodes}
+    outgoing: dict[str, list[tuple[str, str]]] = {}
+    incoming: dict[str, list[tuple[str, str]]] = {}
+    for edge in edges:
+        outgoing.setdefault(edge["source"], []).append((edge["target"], edge["kind"]))
+        incoming.setdefault(edge["target"], []).append((edge["source"], edge["kind"]))
+
+    def _name(path: str) -> str:
+        return titles.get(path) or PurePosixPath(path).name
+
+    def _related(path: str, kind: str) -> str:
+        # Titles repeat across a store ("README", "Overview"), so the
+        # accessible name carries the path as well.
+        name = _name(path)
+        label = html.escape(f"{name}, {path}")
+        embed = ' <span class="map-list-kind">(embed)</span>' if kind == EMBED else ""
+        return (
+            f'<a href="/ui/browse/{html.escape(quote(path, safe="/"))}" '
+            f'aria-label="{label}" title="{html.escape(path)}">{html.escape(name)}</a>{embed}'
+        )
+
+    items = []
+    for node in nodes:
+        path = node["path"]
+        relations = ""
+        for label, related in (
+            ("Links to", outgoing.get(path, [])),
+            ("Linked from", incoming.get(path, [])),
+        ):
+            if related:
+                links = ", ".join(_related(other, kind) for other, kind in sorted(related))
+                relations += (
+                    f'<li><span class="map-list-label">{label} ({len(related)}):</span> '
+                    f"{links}</li>"
+                )
+        if not relations:
+            relations = '<li class="map-list-none">No links to or from this page.</li>'
+        items.append(
+            f'<li><a class="map-list-page" href="/ui/browse/{html.escape(quote(path, safe="/"))}">'
+            f"{html.escape(_name(path))}</a> "
+            f'<span class="map-list-path">{html.escape(path)}</span>'
+            f"<ul>{relations}</ul></li>"
+        )
+    return (
+        '<details class="map-list" id="map-list">'
+        f"<summary>Pages and links as a list ({len(nodes):,})</summary>"
+        f'<ul class="map-list-pages">{"".join(items)}</ul>'
+        "</details>"
+    )
 
 
 def _sort_entries(entries: list[tuple[str, bool]]) -> list[tuple[str, bool]]:
@@ -1285,6 +1051,10 @@ padding:0 20px;height:70px;background:#272738;border-bottom:1px solid #313244;fl
 .top-bar-left{display:flex;align-items:center}
 .app-wordmark{display:block}
 .top-bar-right{display:flex;align-items:center;gap:4px}
+@media(max-width:620px){
+.top-bar:has(.keys-link){padding:0 8px}
+.top-bar:has(.keys-link) .app-wordmark{width:clamp(85px,27vw,150px)}
+}
 .layout{display:flex;flex:1;overflow:hidden}
 .sidebar{width:250px;min-width:0;background:#272738;border-right:1px solid #313244;
 overflow-y:auto;padding:12px;flex-shrink:0;display:flex;flex-direction:column;
@@ -1367,6 +1137,65 @@ padding:14px 16px;font-size:15px;font-weight:600;color:#cdd6f4;cursor:pointer;li
 .meta-accordion-header .icon{transition:transform 150ms ease}
 .meta-accordion[open] .meta-accordion-header .icon{transform:rotate(90deg)}
 .meta-accordion-body{padding:0 16px 16px}
+.backlinks-heading{display:flex;align-items:center;gap:8px}
+.backlinks-count{font-size:11px;font-weight:600;color:#7f849c;background:#181825;
+border-radius:10px;padding:1px 8px}
+.backlinks-body{max-height:min(280px,32vh);overflow-y:auto;padding:0 8px 12px}
+.backlinks-list{list-style:none;margin:0;padding:0}
+.backlink{display:flex;align-items:flex-start;gap:8px;padding:6px 8px;border-radius:6px;
+color:#cdd6f4;text-decoration:none}
+.backlink:hover{background:#2e2e42;text-decoration:none}
+.backlink .icon{flex-shrink:0;margin-top:3px;color:#7f849c}
+.backlink-text{display:flex;flex-direction:column;min-width:0;flex:1}
+.backlink-title{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.backlink-path{font-size:12px;color:#7f849c;overflow:hidden;text-overflow:ellipsis;
+white-space:nowrap}
+.backlink-kind{flex-shrink:0;margin-top:2px;font-size:10px;text-transform:uppercase;
+letter-spacing:0.4px;color:#7f849c;border:1px solid #313244;border-radius:4px;padding:1px 5px}
+.backlinks-empty{font-size:13px;color:#7f849c;padding:0 8px}
+.backlinks-map{display:flex;align-items:center;gap:6px;margin-top:8px;padding:6px 8px;
+font-size:12px;color:#7f849c;border-radius:6px}
+.backlinks-map:hover{color:#94e2d5;background:#2e2e42;text-decoration:none}
+
+/* document map */
+.map-header{display:flex;align-items:baseline;gap:14px;margin-bottom:14px;flex-shrink:0}
+.map-header h1{font-size:20px;font-weight:600;color:#e0e4f0}
+.map-stats{font-size:13px;color:#7f849c}
+.viewer-map{flex:1;min-height:420px;position:relative;border:1px solid #313244;
+border-radius:8px;background:#181825;overflow:hidden}
+.map-canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.map-legend,.map-controls,.map-status{position:absolute;font-size:12px;color:#a6adc8;
+background:rgba(30,30,46,0.88);border:1px solid #313244;border-radius:6px}
+.map-legend{top:10px;left:10px;padding:8px 10px;display:flex;flex-direction:column;gap:4px;
+max-width:200px;pointer-events:none}
+.map-legend-item{display:flex;align-items:center;gap:7px;white-space:nowrap;overflow:hidden;
+text-overflow:ellipsis}
+.map-swatch{width:9px;height:9px;border-radius:50%;flex-shrink:0}
+.map-swatch.hollow{background:none;border:1.5px solid #9399b2}
+.map-legend-rule{border-top:1px solid #313244;margin:3px 0}
+.map-controls{top:10px;right:10px;padding:6px 8px;display:flex;align-items:center;gap:10px}
+.map-controls label{display:flex;align-items:center;gap:6px;cursor:pointer}
+.map-controls input{accent-color:#94e2d5}
+.map-controls button{background:none;border:1px solid #313244;border-radius:5px;color:#cdd6f4;
+font-size:12px;padding:3px 9px;cursor:pointer}
+.map-controls button:hover{border-color:#94e2d5;color:#94e2d5}
+.map-status{bottom:10px;left:10px;right:auto;max-width:calc(100% - 20px);padding:5px 10px;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
+.map-status strong{color:#cdd6f4;font-weight:600}
+.map-canvas:focus-visible{outline:2px solid #94e2d5;outline-offset:-2px}
+.map-help{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;
+clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.map-list{flex-shrink:0;margin-top:12px;border:1px solid #313244;border-radius:8px;
+background:#272738}
+.map-list summary{padding:10px 14px;font-size:14px;font-weight:600;color:#cdd6f4;cursor:pointer}
+.map-list summary:focus-visible,.map-list a:focus-visible{outline:2px solid #94e2d5;
+outline-offset:2px;border-radius:3px}
+.map-list-pages{list-style:none;margin:0;padding:0 14px 12px}
+.map-list-pages>li{padding:10px 0;border-top:1px solid #313244}
+.map-list-page{font-weight:600}
+.map-list-path{font-size:12px;color:#7f849c;margin-left:6px;word-break:break-all}
+.map-list-pages ul{list-style:none;margin:6px 0 0;padding:0;font-size:13px;line-height:1.6}
+.map-list-label,.map-list-kind,.map-list-none{color:#7f849c}
 .right-bottom{flex-shrink:0;border-top:1px solid #313244;padding:12px 16px}
 
 /* breadcrumbs */
@@ -1400,6 +1229,15 @@ border-bottom:1px solid #313244;font-weight:500}
 .file-table .name a,.file-table .dir a{display:inline-flex;align-items:center;gap:6px}
 .file-table .name a{color:#94e2d5}
 .file-table .dir a{color:#cdd6f4}
+.key-manager{width:100%;max-width:840px;margin:0 auto;overflow-wrap:anywhere}
+.key-manager h1{margin:0 0 8px}.key-manager h2{font-size:19px;margin:0 0 12px}
+.key-manager section{margin:26px 0}.key-form{display:flex;flex-wrap:wrap;gap:12px;
+align-items:flex-end}.key-form label{display:grid;gap:5px;font-size:14px}
+.key-form label:first-of-type{flex:1;min-width:160px}.key-form .path-input{margin:0}
+.key-items{list-style:none;display:grid;gap:10px;padding:0}.key-row{display:flex;
+justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.key-row summary{color:#f38ba8;cursor:pointer}.key-row details form{margin-top:8px}
+.key-secret{user-select:all;font-family:monospace;white-space:pre-wrap}
 .activity-header{margin-bottom:22px}.activity-kicker{font-size:12px;text-transform:uppercase;
 letter-spacing:.09em;color:#94e2d5;margin-bottom:6px}.activity-subtitle{color:#7f849c;margin-top:7px}
 .activity-feed{display:flex;flex-direction:column;gap:12px}.change-card{background:#272738;
@@ -1533,12 +1371,10 @@ h2{font-size:17px;color:#e0e4f0;margin-bottom:12px;font-weight:500}
 .error-msg{color:#f38ba8;background:rgba(243,139,168,0.08);padding:12px;
 border-radius:4px;border-left:3px solid #f38ba8;margin-bottom:12px}
 
-/* mermaid diagrams */
-.markdown-body .mermaid,.viewer-mermaid .mermaid{background:#181825;
-padding:1.5rem;border-radius:6px;margin-bottom:1.5rem;display:flex;
-justify-content:center;position:relative}
-.mermaid-hint{position:absolute;top:6px;right:10px;font-size:10px;
-color:#585b70;pointer-events:none;z-index:1}
+/* Mermaid frames */
+.mermaid-preview{display:block;border:1px solid #313244;border-radius:6px;
+background:#181825;width:100%;height:clamp(16rem,45vh,28rem);margin-bottom:1.5rem}
+.viewer-mermaid .mermaid-preview{height:clamp(20rem,65vh,48rem);margin-bottom:0}
 
 /* rich content viewers */
 .viewer-image{display:flex;justify-content:center;align-items:center;flex:1;
@@ -1550,10 +1386,6 @@ margin-top:12px}
 .viewer-html-frame{flex:1;border:1px solid #313244;border-radius:6px;
 overflow:hidden;min-height:400px;background:#fff}
 .viewer-html-frame iframe{width:100%;height:100%;border:none;min-height:600px}
-.viewer-mermaid{display:flex;justify-content:center;align-items:center;flex:1;
-padding:2rem;min-height:300px}
-.viewer-mermaid .mermaid{background:#181825;padding:2rem;border-radius:6px;
-display:flex;justify-content:center;width:100%;overflow-x:auto}
 .viewer-toolbar{display:flex;align-items:center;gap:8px;padding:8px 0;
 margin-bottom:8px;flex-shrink:0}
 .viewer-toolbar .badge{display:inline-flex;align-items:center;gap:4px;
@@ -1611,21 +1443,11 @@ background:#181825;overflow:hidden}
    The source's own body styles (via @scope) override these when set, so dark-
    themed source HTML still renders dark. The point is that neutral source HTML
    (no body bg/color) doesn't disappear into Stash's dark theme. */
-.embedded-html{margin:1.5rem 0;padding:18px 22px;border:1px solid #313244;
-border-radius:8px;background:#fff;color:#1e1e2e;color-scheme:light;overflow:auto}
-/* Trim outside margins along the last-child chain so neither the source's
-   own stacking margins (e.g. `section { margin-bottom: 2rem }`) nor UA
-   defaults on deep-nested last children (e.g. `<ol>` inside the final
-   section) create dead space at the bottom of the wrapper. Same for the
-   first-child chain at the top. Specificity (0,2,0) and higher beats the
-   source's `:scope <el>` rules (0,1,1). Three levels covers the typical
-   nesting: wrapper > section > ol > li. */
-.embedded-html > *:first-child,
-.embedded-html > *:first-child > *:first-child,
-.embedded-html > *:first-child > *:first-child > *:first-child{margin-top:0}
-.embedded-html > *:last-child,
-.embedded-html > *:last-child > *:last-child,
-.embedded-html > *:last-child > *:last-child > *:last-child{margin-bottom:0}
+.embedded-html{margin:1.5rem 0;border:1px solid #313244;border-radius:8px;overflow:hidden}
+.embedded-html iframe{display:block;width:100%;height:200px;border:0;background:white}
+.preview-open-link{display:block;padding:6px 10px}
+.preview-open-link[hidden]{display:none}
+
 
 /* openapi schema viewer */
 .viewer-openapi{padding:24px 32px}
@@ -1854,131 +1676,27 @@ var _unsaved=false;
   }
 })();
 
-function _initPanZoom(wrap){
-  if(!wrap.firstElementChild)return;
-  var child=wrap.firstElementChild;
-  var scale=1,tx=0,ty=0,panning=false,px=0,py=0,ptx=0,pty=0;
-  var MIN=0.2,MAX=5;
-  child.style.transformOrigin='0 0';
-  function apply(){child.style.transform='translate('+tx+'px,'+ty+'px) scale('+scale+')';}
-  function zoomAt(cx,cy,factor){
-    var ns=Math.min(Math.max(scale*factor,MIN),MAX);
-    var rect=wrap.getBoundingClientRect();
-    var mx=cx-rect.left, my=cy-rect.top;
-    tx=mx-(mx-tx)*(ns/scale); ty=my-(my-ty)*(ns/scale);
-    scale=ns; apply();
-  }
-  // Wheel handler:
-  //  - ctrlKey set → trackpad pinch (browser convention) or ctrl+wheel: zoom.
-  //    Uses an exponential curve so pinch tracks the gesture smoothly instead
-  //    of stepping in fixed 10% increments.
-  //  - Otherwise → if we're zoomed in, pan the embed using deltaX/deltaY
-  //    (handles two-finger trackpad pan). At scale=1 we let the wheel pass
-  //    through so the page can scroll normally past the diagram.
-  wrap.addEventListener('wheel',function(e){
-    if(e.ctrlKey){
-      e.preventDefault();
-      zoomAt(e.clientX,e.clientY,Math.exp(-e.deltaY*0.01));
-      return;
-    }
-    if(scale>1.001){
-      e.preventDefault();
-      tx-=e.deltaX; ty-=e.deltaY; apply();
-    }
-  },{passive:false});
-  // Safari trackpad gesture events — same logic, different API.
-  var gestureScale=1;
-  wrap.addEventListener('gesturestart',function(e){e.preventDefault();gestureScale=scale;});
-  wrap.addEventListener('gesturechange',function(e){
-    e.preventDefault();
-    var ns=Math.min(Math.max(gestureScale*e.scale,MIN),MAX);
-    zoomAt(e.clientX,e.clientY,ns/scale);
-  });
-  wrap.addEventListener('gestureend',function(e){e.preventDefault();});
-  wrap.addEventListener('mousedown',function(e){
-    if(e.target.closest('a'))return;
-    panning=true;px=e.clientX;py=e.clientY;ptx=tx;pty=ty;
-    wrap.style.cursor='grabbing';e.preventDefault();
-  });
-  document.addEventListener('mousemove',function(e){
-    if(!panning)return;
-    tx=ptx+(e.clientX-px);ty=pty+(e.clientY-py);apply();
-  });
-  document.addEventListener('mouseup',function(){
-    if(panning){panning=false;wrap.style.cursor='grab';}
-  });
-  // Touch handlers for actual touchscreens (iPad, hybrid laptops). One finger
-  // pans; two fingers pinch-zoom around the midpoint.
-  var t1=null,t2=null,touchStartDist=0,touchStartScale=1,touchStartMid=null;
-  function dist(a,b){var dx=a.clientX-b.clientX,dy=a.clientY-b.clientY;return Math.hypot(dx,dy);}
-  function mid(a,b){return{x:(a.clientX+b.clientX)/2,y:(a.clientY+b.clientY)/2};}
-  wrap.addEventListener('touchstart',function(e){
-    if(e.touches.length===1){
-      t1=e.touches[0];t2=null;
-      px=t1.clientX;py=t1.clientY;ptx=tx;pty=ty;panning=true;
-    }else if(e.touches.length===2){
-      panning=false;
-      t1=e.touches[0];t2=e.touches[1];
-      touchStartDist=dist(t1,t2);touchStartScale=scale;touchStartMid=mid(t1,t2);
-    }
-    if(e.touches.length>0)e.preventDefault();
-  },{passive:false});
-  wrap.addEventListener('touchmove',function(e){
-    if(e.touches.length===1&&panning){
-      e.preventDefault();
-      tx=ptx+(e.touches[0].clientX-px);ty=pty+(e.touches[0].clientY-py);apply();
-    }else if(e.touches.length===2&&touchStartDist>0){
-      e.preventDefault();
-      var d=dist(e.touches[0],e.touches[1]);
-      var ns=Math.min(Math.max(touchStartScale*(d/touchStartDist),MIN),MAX);
-      zoomAt(touchStartMid.x,touchStartMid.y,ns/scale);
-    }
-  },{passive:false});
-  wrap.addEventListener('touchend',function(e){
-    if(e.touches.length<2){touchStartDist=0;}
-    if(e.touches.length===0){panning=false;}
-  });
-  wrap.style.cursor='grab';
-  wrap.style.overflow='hidden';
-}
-
-if(typeof mermaid!=='undefined'){
-  mermaid.initialize({
-    startOnLoad:false,
-    theme:'dark',
-    themeVariables:{
-      primaryColor:'#94e2d5',
-      primaryTextColor:'#cdd6f4',
-      primaryBorderColor:'#313244',
-      lineColor:'#7f849c',
-      secondaryColor:'#272738',
-      tertiaryColor:'#1e1e2e',
-      background:'#181825',
-      mainBkg:'#272738',
-      nodeBorder:'#94e2d5',
-    }
-  });
-  document.querySelectorAll('pre code.language-mermaid').forEach(function(block){
-    var pre=block.parentElement;
-    var container=document.createElement('div');
-    container.className='mermaid';
-    container.textContent=block.textContent;
-    pre.parentElement.replaceChild(container,pre);
-  });
-  mermaid.run().then(function(){
-    document.querySelectorAll('.mermaid').forEach(function(el){
-      _initPanZoom(el);
-      var hint=document.createElement('span');
-      hint.className='mermaid-hint';
-      hint.textContent='Pinch or ⌃scroll to zoom · Drag to pan';
-      el.appendChild(hint);
-    });
-  });
-}
+document.querySelectorAll('pre > code.language-mermaid').forEach(function(block){
+  const frame=document.createElement('iframe');
+  frame.className='mermaid-preview';
+  frame.title='Mermaid diagram';
+  frame.setAttribute('sandbox','allow-scripts');
+  frame.referrerPolicy='no-referrer';
+  frame.loading='lazy';
+  frame.src='/ui/mermaid-preview#'+encodeURIComponent(block.textContent);
+  block.parentElement.replaceWith(frame);
+});
 
 // Gantt code blocks in markdown
 if(typeof StashGantt!=='undefined'){
-  document.querySelectorAll('pre code.language-gantt').forEach(function(block){
+  var standalone=document.getElementById('gantt-root');
+  if(standalone && standalone.dataset.chart){
+    StashGantt.render(standalone,JSON.parse(standalone.dataset.chart),{
+      readOnly:!standalone.dataset.savePath,
+      savePath:standalone.dataset.savePath,revision:standalone.dataset.revision
+    });
+  }
+  document.querySelectorAll('.markdown-body pre code.language-gantt').forEach(function(block){
     var yaml=block.textContent;
     var pre=block.parentElement;
     var container=document.createElement('div');
@@ -2036,6 +1754,10 @@ def _page(
     path: str = "",
     hide_edit: bool = False,
     folder_path: str | None = None,
+    *,
+    oauth_enabled: bool = False,
+    api_keys_enabled: bool = False,
+    interactive: bool = True,
 ) -> str:
     """Wrap content in the three-panel layout."""
     right_panel = f'<aside class="right-panel">{right}</aside>' if right else ""
@@ -2081,27 +1803,43 @@ def _page(
         )
 
     toolbar_right_items = ""
-    toolbar_right_items += (
-        f'<button class="panel-toggle" onclick="toggleSidebar()" '
-        f'title="Toggle sidebar">{_icon("panel-left")}</button>'
-    )
+    if sidebar and interactive:
+        toolbar_right_items += (
+            f'<button class="panel-toggle" onclick="toggleSidebar()" '
+            f'title="Toggle sidebar">{_icon("panel-left")}</button>'
+        )
     if right:
         toolbar_right_items += (
             f'<button class="panel-toggle" onclick="toggleRight()" '
             f'title="Toggle info panel">{_icon("panel-right")}</button>'
         )
 
+    if oauth_enabled:
+        if api_keys_enabled:
+            toolbar_right_items += (
+                '<a class="btn-activity keys-link" href="/ui/api-keys">MCP API keys</a>'
+            )
+        toolbar_right_items += '<a class="btn-activity" href="/auth/logout">Sign out</a>'
+
+    document_assets = ""
+    if interactive:
+        document_assets = (
+            f'<script src="{_static_url("vendor/document-previews.js")}"></script>'
+            f'<link rel="stylesheet" href="{_static_url("vendor/github-dark.min.css")}">'
+            f'<script src="{_static_url("vendor/highlight.min.js")}"></script>'
+            f'<script src="{_static_url("vendor/languages/terraform.min.js")}"></script>'
+            f'<script src="{_static_url("vendor/stash-gantt.js")}"></script>'
+        )
+    sidebar_panel = f'<nav class="sidebar">{sidebar}</nav>' if sidebar else ""
+    scripts = f"<script>{_JS}</script>" if interactive else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)} – Stash-MCP</title>
 <style>{_CSS}</style>
-<link rel="stylesheet" href="{_static_url("vendor/github-dark.min.css")}">
-<script src="{_static_url("vendor/highlight.min.js")}"></script>
-<script src="{_static_url("vendor/languages/terraform.min.js")}"></script>
-<script src="{_static_url("vendor/mermaid.min.js")}"></script>
-<script src="{_static_url("vendor/stash-gantt.js")}"></script>
+{document_assets}
 </head>
 <body>
 <div class="app">
@@ -2112,7 +1850,7 @@ def _page(
 <div class="top-bar-right">{toolbar_right_items}</div>
 </header>
 <div class="layout">
-<nav class="sidebar">{sidebar}</nav>
+{sidebar_panel}
 <div class="center">
 {mode_tabs}
 <div class="center-content"><div class="center-inner">{center}</div></div>
@@ -2120,7 +1858,7 @@ def _page(
 {right_panel}
 </div>
 </div>
-<script>{_JS}</script>
+{scripts}
 </body></html>"""
 
 
@@ -2131,7 +1869,8 @@ def _sidebar_html(
     read_only: bool = False,
 ) -> str:
     """Build sidebar HTML with header + search + tree."""
-    tree = _build_tree_html(filesystem, active=active)
+    with filesystem.git_metadata_snapshot():
+        tree = _build_tree_html(filesystem, active=active)
     vector_attr = ' data-vector-search="true"' if search_enabled else ""
     placeholder = "Search content\u2026" if search_enabled else "Search files..."
     results_div = '<div id="search-results" class="search-results"></div>' if search_enabled else ""
@@ -2142,6 +1881,7 @@ def _sidebar_html(
         '<div class="sidebar-header">'
         f'{new_doc_btn}'
         f'<a href="/ui/activity" class="btn-activity">{_icon("history")} Recent changes</a>'
+        f'<a href="/ui/map" class="btn-activity">{_icon("waypoints")} Document map</a>'
         f'<div class="search-box"{vector_attr}>'
         f'<input type="text" id="tree-search" class="search-input" '
         f'placeholder="{placeholder}" aria-label="Search" '
@@ -2158,11 +1898,155 @@ def _sidebar_html(
 # ---------------------------------------------------------------------------
 
 
+class _GanttDateEdit(BaseModel):
+    section: int = Field(ge=0)
+    task: int = Field(ge=0)
+    start: date
+    end: date
+
+
+class _GanttSchedule(BaseModel):
+    revision: str
+    changes: list[_GanttDateEdit]
+
+
+def _gantt_revision(content: str) -> str:
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def _gantt_chart_data(source: str) -> dict:
+    """Project chart fields into plain scalar data for the standalone and fenced viewers."""
+    data = _yaml.safe_load(source)
+    if not isinstance(data, dict) or not isinstance(data.get("sections"), list):
+        raise ValueError("Expected a sections list")
+
+    def fields(mapping, names):
+        if not isinstance(mapping, dict):
+            raise ValueError("Sections and tasks must be mappings")
+        result = {}
+        for name in names:
+            if name in mapping and mapping[name] is not None:
+                value = mapping[name]
+                if not isinstance(value, (str, int, float, date)):
+                    raise ValueError(f"Expected a scalar for {name}")
+                result[name] = value.isoformat() if isinstance(value, date) else str(value)
+        return result
+
+    chart = fields(data, ("title",))
+    sections = []
+    for section in data["sections"]:
+        entry = fields(section, ("name",))
+        tasks = section.get("tasks", [])
+        if not isinstance(tasks, list):
+            raise ValueError("Expected a tasks list")
+        entry["tasks"] = [
+            fields(task, ("id", "title", "start", "end", "duration", "depends")) for task in tasks
+        ]
+        sections.append(entry)
+    chart["sections"] = sections
+    return chart
+
+
+def _reschedule_shared_gantt(source: str, changes: list[_GanttDateEdit]) -> str:
+    """Detach edited rows when an alias or merge supplies their original values."""
+    data = _yaml.safe_load(source)
+    try:
+        sections = list(data["sections"])
+        for change in changes:
+            if change.end < change.start:
+                raise ValueError("The task ends before its start")
+            section = dict(sections[change.section])
+            tasks = list(section["tasks"])
+            task = dict(tasks[change.task])
+            if "start" not in task:
+                raise ValueError("Expected a task start date")
+            for key, value in (("start", change.start), ("end", change.end)):
+                if key == "start" or task.get("end") is not None:
+                    task[key] = value.isoformat() if isinstance(task.get(key), str) else value
+            tasks[change.task] = task
+            section["tasks"] = tasks
+            sections[change.section] = section
+        data["sections"] = sections
+    except (IndexError, KeyError, TypeError) as exc:
+        raise ValueError("The chart no longer contains that task") from exc
+    return _yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+
+
+def _reschedule_gantt(source: str, changes: list[_GanttDateEdit]) -> str:
+    """Replace date scalars in place so comments, unknown fields and duration styles survive."""
+    root = _yaml.compose(source, Loader=_yaml.SafeLoader)
+
+    def field(node, key):
+        if isinstance(node, _yaml.MappingNode):
+            for name, value in reversed(node.value):
+                if name.value == key:
+                    return value
+        return None
+
+    def item(node, index):
+        if not isinstance(node, _yaml.SequenceNode) or index >= len(node.value):
+            raise ValueError("The chart no longer contains that task")
+        return node.value[index]
+
+    # Aliases share Node objects. Editing their definition would also
+    # reschedule another task, even if its own row was never dragged.
+    seen, shared = set(), set()
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            shared.add(node)
+            continue
+        seen.add(node)
+        if isinstance(node, _yaml.MappingNode):
+            pending.extend(value for _, value in node.value)
+        elif isinstance(node, _yaml.SequenceNode):
+            pending.extend(node.value)
+
+    sections = field(root, "sections")
+    replacements = {}
+    for change in changes:
+        section = item(sections, change.section)
+        tasks = field(section, "tasks")
+        task = item(tasks, change.task)
+        if shared.intersection((sections, section, tasks, task)) or field(task, "<<") is not None:
+            return _reschedule_shared_gantt(source, changes)
+        if change.end < change.start:
+            raise ValueError("The task ends before its start")
+        for name, value in (("start", change.start), ("end", change.end)):
+            node = field(task, name)
+            if name == "end" and (node is None or node.tag == "tag:yaml.org,2002:null"):
+                continue  # Keep duration-based tasks in their original form.
+            if not isinstance(node, _yaml.ScalarNode):
+                return _reschedule_shared_gantt(source, changes)
+            start, end = node.start_mark.index, node.end_mark.index
+            if not (task.start_mark.index <= start < end <= task.end_mark.index):
+                return _reschedule_shared_gantt(source, changes)
+            token = source[start:end]
+            if node in shared or token.lstrip().startswith(("&", "!")):
+                return _reschedule_shared_gantt(source, changes)
+            replacement = value.isoformat()
+            if node.style in ("'", '"'):
+                replacement = f"{node.style}{replacement}{node.style}"
+            elif token.endswith("\n"):
+                replacement += "\n"
+            replacements[start, end] = replacement
+    for (start, end), value in sorted(replacements.items(), reverse=True):
+        source = source[:start] + value + source[end:]
+    return source
+
+
 def create_ui_router(
     filesystem: FileSystem,
     search_engine=None,
     read_only: bool = False,
     git_backend=None,
+    link_index: LinkIndex | None = None,
+    *,
+    emit_event=emit,
+    oauth_enabled: bool = False,
+    api_keys_enabled: bool = False,
+    guard_write=guard_content_writes(),
 ) -> APIRouter:
     """Create UI router with content browser & editor.
 
@@ -2173,14 +2057,70 @@ def create_ui_router(
             endpoints return HTTP 403.
         git_backend: Optional Git backend used to populate activity, history,
             and revision views. History UI shows an enablement message when omitted.
+        link_index: Optional LinkIndex shared with the MCP server; one is
+            created when omitted.
+        oauth_enabled: Show the sign-out link in the shared toolbar.
+        api_keys_enabled: Show personal key management when OAuth is also enabled.
+        guard_write: Decorator for serializing validated live content mutations.
 
     Returns:
         FastAPI router for UI
     """
     _search_enabled = search_engine is not None
+    if link_index is None:
+        link_index = LinkIndex(filesystem)
     router = APIRouter()
+    render_page = functools.partial(
+        _page, oauth_enabled=oauth_enabled, api_keys_enabled=api_keys_enabled
+    )
 
-    def _is_visible_path(path: str, *, allow_directory: bool = False) -> bool:
+    @router.get("/ui/mermaid-preview", response_class=HTMLResponse)
+    async def mermaid_preview():
+        # Only these two local scripts may execute. The URL fragment carries
+        # the source to the browser without including it in HTTP requests.
+        nonce = secrets.token_urlsafe(24)
+        policy = (
+            "sandbox allow-scripts; default-src 'none'; "
+            f"script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+            "img-src data:; font-src data:; base-uri 'none'; form-action 'none'; "
+            "frame-ancestors 'self'"
+        )
+        page = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mermaid diagram</title>
+<style>
+*{{box-sizing:border-box}}html,body{{height:100%;margin:0}}
+body{{background:#181825;color:#cdd6f4;font:14px system-ui,sans-serif}}
+#viewport{{height:100%;overflow:hidden;touch-action:none;cursor:grab}}
+#viewport:focus-visible{{outline:2px solid #94e2d5;outline-offset:-2px}}
+#diagram{{height:100%;display:grid;place-items:center;padding:16px;transform-origin:0 0}}
+#diagram svg{{display:block;max-width:100%;max-height:100%}}
+nav{{position:absolute;right:8px;top:8px;display:flex;gap:3px}}
+button{{background:#272738;color:#cdd6f4;border:1px solid #585b70;border-radius:4px;
+font:inherit;min-width:28px;height:28px;cursor:pointer}}
+button:focus-visible{{outline:2px solid #94e2d5}}
+#feedback{{padding:12px;white-space:pre-wrap;overflow-wrap:anywhere}}
+[hidden]{{display:none!important}}
+</style>
+<script defer nonce="{nonce}" src="{_static_url("vendor/mermaid.min.js")}"></script>
+<script defer nonce="{nonce}" src="{_static_url("mermaid-preview.js")}"></script>
+</head><body><p id="feedback" role="status">Loading diagram…</p>
+<div id="viewport" tabindex="0" role="application"
+aria-label="Diagram. Arrow keys pan, plus and minus zoom, 0 resets." hidden>
+<div id="diagram"></div></div>
+<nav aria-label="Diagram controls" hidden>
+<button id="zoom-out" aria-label="Zoom out">−</button>
+<button id="zoom-in" aria-label="Zoom in">+</button>
+<button id="reset" aria-label="Reset pan and zoom">Reset</button>
+</nav></body></html>"""
+        return HTMLResponse(page, headers={
+            "Content-Security-Policy": policy,
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        })
+
+    def _is_visible_path(path: str, *, allow_directory: bool | None = None) -> bool:
         """Apply the content browser's containment, hidden-path, and glob rules."""
         if not path or any(part.startswith(".") for part in PurePosixPath(path).parts):
             return False
@@ -2188,8 +2128,8 @@ def create_ui_router(
             resolved = filesystem._resolve_path(path)
         except (InvalidPathError, ValueError):
             return False
-        if allow_directory and resolved.is_dir():
-            return True
+        if allow_directory is not None and resolved.is_dir():
+            return allow_directory
         return filesystem._matches_patterns(path)
 
     async def _activity_html(scope: str = "", revision_path: str | None = None) -> str:
@@ -2270,7 +2210,7 @@ def create_ui_router(
                   f'<h1>{html.escape(label)}</h1><p class="activity-subtitle">'
                   'Recent commits and the files they changed.</p></div>'
                   + await _activity_html(scope))
-        return _page(
+        return render_page(
             f"Changes · {label}",
             sidebar,
             center,
@@ -2281,7 +2221,7 @@ def create_ui_router(
     @router.get("/ui/history/{path:path}", response_class=HTMLResponse)
     async def ui_history(path: str, revision: str = "") -> str:
         path = path.strip("/")
-        if not _is_visible_path(path):
+        if not _is_visible_path(path, allow_directory=False):
             raise HTTPException(status_code=404, detail="Path not found")
         sidebar = _sidebar_html(filesystem, active=path, search_enabled=_search_enabled,
                                 read_only=read_only)
@@ -2307,7 +2247,7 @@ def create_ui_router(
                 f'<p class="activity-subtitle">{html.escape(path)}</p></div>'
                 + await _activity_html(path, revision_path=path)
             )
-        return _page(f"History · {PurePosixPath(path).name}", sidebar, center,
+        return render_page(f"History · {PurePosixPath(path).name}", sidebar, center,
                      mode="history", path=path, hide_edit=read_only)
 
     # --- redirect /ui to /ui/browse/ ---
@@ -2315,6 +2255,44 @@ def create_ui_router(
     async def ui_home():
         """Redirect to browse root."""
         return RedirectResponse(url="/ui/browse/", status_code=302)
+
+    # --- document map (link graph of the whole stash) ---
+    @router.get("/ui/map", response_class=HTMLResponse)
+    async def ui_map(focus: str = "") -> str:
+        """Show how documents link to and embed each other."""
+        focus = posixpath.normpath(focus.strip("/")) if focus.strip("/") else ""
+        sidebar = _sidebar_html(filesystem, active=focus, search_enabled=_search_enabled,
+                                read_only=read_only)
+        graph = await asyncio.to_thread(link_index.graph)
+        nodes, edges = graph["nodes"], graph["edges"]
+        if not nodes:
+            center = (
+                '<div class="map-header"><h1>Document map</h1></div>'
+                '<div class="history-empty">No markdown or HTML documents to map yet.</div>'
+            )
+            return render_page("Document map", sidebar, center)
+
+        linked = {edge["source"] for edge in edges} | {edge["target"] for edge in edges}
+        unlinked = len(nodes) - len(linked)
+        pages = sum(1 for node in nodes if node["document"])
+        stats = (
+            f"{pages:,} page{'s' if pages != 1 else ''} \u00b7 "
+            f"{len(edges):,} link{'s' if len(edges) != 1 else ''}"
+        )
+        if unlinked:
+            stats += f" \u00b7 {unlinked:,} unlinked"
+        js_data = _json.dumps(graph).replace("</", "<\\/")
+        js_focus = _json.dumps(focus).replace("</", "<\\/")
+        center = (
+            f'<div class="map-header"><h1>Document map</h1>'
+            f'<span class="map-stats">{stats}</span></div>'
+            '<div class="viewer-map" id="map-root"></div>'
+            f"{_map_list_html(nodes, edges)}"
+            f'<script src="{_static_url("vendor/stash-map.js")}"></script>'
+            f'<script>StashMap.render(document.getElementById("map-root"),'
+            f'{js_data},{{focus:{js_focus},listId:"map-list"}});</script>'
+        )
+        return render_page("Document map", sidebar, center)
 
     # --- browse (directory listing or file view) ---
     @router.get("/ui/browse/{path:path}", response_class=HTMLResponse)
@@ -2333,7 +2311,7 @@ def create_ui_router(
                 f'<div class="breadcrumbs">{breadcrumbs}</div>'
                 '<div class="error-msg">Invalid path.</div>'
             )
-            return _page("Error", sidebar, center)
+            return render_page("Error", sidebar, center)
 
         # --- directory listing ---
         if full.is_dir():
@@ -2388,7 +2366,7 @@ def create_ui_router(
                 f"<h1>{html.escape(title)}</h1>"
                 f"{table}"
             )
-            return _page(f"Browse {title}", sidebar, center, folder_path=path)
+            return render_page(f"Browse {title}", sidebar, center, folder_path=path)
 
         # --- file view ---
         if full.is_file():
@@ -2403,11 +2381,11 @@ def create_ui_router(
                         f'<div class="breadcrumbs">{breadcrumbs}</div>'
                         f'<div class="error-msg">Error reading file: {html.escape(str(exc))}</div>'
                     )
-                    return _page("Error", sidebar, center)
+                    return render_page("Error", sidebar, center)
 
             escaped_content = html.escape(content) if content else ""
             toc_html = ""
-            escaped_path = html.escape(path)
+            escaped_path = html.escape(quote(path, safe="/"))
 
             if suffix in _IMAGE_EXTENSIONS:
                 raw_url = f"/ui/raw/{escaped_path}"
@@ -2433,58 +2411,48 @@ def create_ui_router(
                     f'</div></div>'
                 )
             elif suffix in _HTML_EXTENSIONS:
-                b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
-                raw_url = f"/ui/raw/{escaped_path}"
+                raw_url = "/ui/raw/" + html.escape(quote(path, safe="/"))
                 center = (
-                    f'<div class="viewer-toolbar">'
+                    '<div class="viewer-toolbar">'
                     f'<span class="badge">{_icon("globe")} text/html</span>'
-                    f'<a href="{raw_url}" target="_blank" class="btn-raw">'
+                    f'<a href="{raw_url}" target="_blank" rel="noopener noreferrer" '
+                    'class="btn-raw">'
                     f'{_icon("external-link")} Open in new tab</a></div>'
-                    f'<div class="viewer-html-frame">'
-                    f'<iframe src="data:text/html;base64,{b64}" '
-                    f'sandbox="allow-scripts" '
-                    f'title="{html.escape(PurePosixPath(path).name)}"></iframe></div>'
+                    + html_preview(content, path, filesystem, standalone=True)
                 )
             elif suffix in _MERMAID_EXTENSIONS:
                 center = (
                     f'<div class="viewer-toolbar">'
                     f'<span class="badge">{_icon("git-branch")} Mermaid diagram</span></div>'
                     f'<div class="viewer-mermaid">'
-                    f'<div class="mermaid">{escaped_content}</div></div>'
+                    f'<iframe class="mermaid-preview" title="Mermaid diagram" '
+                    f'sandbox="allow-scripts" referrerpolicy="no-referrer" '
+                    f'src="/ui/mermaid-preview#{quote(content, safe="")}"></iframe></div>'
                 )
             elif suffix in _GANTT_EXTENSIONS:
-                gantt_data = None
-                gantt_error = False
                 try:
-                    gantt_data = _yaml.safe_load(content)
-                except Exception as exc:
-                    gantt_error = True
+                    chart = _gantt_chart_data(content)
+                    payload = html.escape(_json.dumps(chart), quote=True)
+                    edit_attrs = "" if read_only else (
+                        f' data-save-path="{html.escape(path, quote=True)}"'
+                        f' data-revision="{_gantt_revision(content)}"'
+                    )
                     center = (
-                        f'<div class="error-msg">Invalid YAML: {html.escape(str(exc))}</div>'
+                        f'<div class="viewer-gantt" id="gantt-root"'
+                        f' data-chart="{payload}"{edit_attrs}></div>'
+                    )
+                except (ValueError, _yaml.YAMLError, RecursionError) as exc:
+                    center = (
+                        f'<div class="error-msg">Invalid Gantt chart: {html.escape(str(exc))}</div>'
                         f'<div class="viewer-content"><pre>{escaped_content}</pre></div>'
                     )
-                if gantt_data is not None:
-                    js_data = _json.dumps(gantt_data, default=str).replace("</", "<\\/")
-                    js_path = _json.dumps(path).replace("</", "<\\/")
-                    ro_flag = "true" if read_only else "false"
-                    center = (
-                        f'<div class="viewer-gantt" id="gantt-root"></div>'
-                        f'<script>'
-                        f'document.addEventListener("DOMContentLoaded",function(){{'
-                        f'StashGantt.render(document.getElementById("gantt-root"),'
-                        f'{js_data},{{savePath:{js_path},readOnly:{ro_flag}}});'
-                        f'}});</script>'
-                    )
-                elif not gantt_error:
-                    center = (
-                        f'<div class="viewer-content"><pre>{escaped_content}</pre></div>'
-                    )
-            elif path.endswith((".md", ".markdown")):
+            elif suffix in {".md", ".markdown"}:
                 base_dir = str(PurePosixPath(path).parent)
                 if base_dir == ".":
                     base_dir = ""
-                rendered, toc_html = _render_markdown(content, filesystem, base_dir)
-                rendered = _rewrite_relative_urls(rendered, base_dir)
+                rendered, toc_html = _render_markdown(
+                    content, filesystem, base_dir, document_path=path
+                )
                 center = (
                     f'<div class="viewer-content markdown-body">{rendered}</div>'
                 )
@@ -2578,6 +2546,8 @@ def create_ui_router(
                 "</div></form>"
                 "</div>"
             )
+            backlinks = await asyncio.to_thread(link_index.backlinks, posixpath.normpath(path))
+            backlinks_html = _backlinks_html(path, backlinks)
             if toc_html:
                 # Markdown with headings: scrollable TOC + collapsed accordion
                 right = (
@@ -2585,6 +2555,7 @@ def create_ui_router(
                     f'<h2 class="toc-heading">{_icon("list")} On This Page</h2>'
                     f'<nav class="toc-nav" id="toc-nav">{toc_html}</nav>'
                     '</div>'
+                    f'{backlinks_html}'
                     '<div class="right-meta-accordion">'
                     '<details class="meta-accordion">'
                     f'<summary class="meta-accordion-header">Document Metadata {_icon("chevron-right")}</summary>'
@@ -2596,6 +2567,7 @@ def create_ui_router(
             else:
                 # Non-markdown or no headings: no TOC, metadata expanded
                 right = (
+                    f'{backlinks_html}'
                     '<div class="right-meta-accordion">'
                     '<details class="meta-accordion" open>'
                     f'<summary class="meta-accordion-header">Document Metadata {_icon("chevron-right")}</summary>'
@@ -2605,7 +2577,7 @@ def create_ui_router(
                     f'<div class="right-bottom">{_action_stack}</div>'
                 )
             hide_edit = read_only or is_binary
-            return _page(
+            return render_page(
                 PurePosixPath(path).name, sidebar, center, right, mode="view", path=path,
                 hide_edit=hide_edit,
             )
@@ -2615,7 +2587,7 @@ def create_ui_router(
             f'<div class="breadcrumbs">{breadcrumbs}</div>'
             '<div class="error-msg">Path not found.</div>'
         )
-        return _page("Not Found", sidebar, center)
+        return render_page("Not Found", sidebar, center)
 
     # also handle bare /ui/browse/ (no trailing path)
     @router.get("/ui/browse/", response_class=HTMLResponse)
@@ -2656,11 +2628,29 @@ def create_ui_router(
         """Parse Gantt YAML and return JSON for the client-side renderer."""
         from fastapi.responses import JSONResponse
         try:
-            data = _yaml.safe_load(yaml)
-            return JSONResponse(_json.loads(_json.dumps(data, default=str)))
-        except Exception as exc:
-            logger.warning("Gantt YAML parse error: %s", exc)
+            return JSONResponse(_gantt_chart_data(yaml))
+        except (ValueError, _yaml.YAMLError, RecursionError):
             return JSONResponse({"error": "Invalid Gantt YAML"}, status_code=400)
+
+    @router.put("/ui/gantt-schedule/{path:path}")
+    @guard_write
+    async def ui_save_gantt(path: str, schedule: _GanttSchedule):
+        if read_only:
+            raise HTTPException(403, "This Stash-MCP instance is read-only")
+        if PurePosixPath(path).suffix.lower() not in _GANTT_EXTENSIONS:
+            raise HTTPException(400, "Expected a standalone Gantt chart")
+        try:
+            content = filesystem.read_file(path)
+            if schedule.revision != _gantt_revision(content):
+                raise HTTPException(409, "The chart changed on disk. Reload before saving.")
+            updated = _reschedule_gantt(content, schedule.changes)
+            filesystem.write_file(path, updated)
+        except FSFileNotFoundError as exc:
+            raise HTTPException(404, "Chart not found") from exc
+        except (InvalidPathError, ValueError, _yaml.YAMLError, RecursionError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        emit_event(CONTENT_UPDATED, path)
+        return {"revision": _gantt_revision(updated)}
 
     # --- raw file serving (images, SVG, HTML) ---
     @router.get("/ui/raw/{path:path}")
@@ -2678,11 +2668,15 @@ def create_ui_router(
             data = full.read_bytes()
         except Exception as exc:
             return Response(content=f"Error: {exc}", status_code=500)
-        suffix = PurePosixPath(path).suffix.lower()
-        headers: dict[str, str] = {}
-        if suffix in _HTML_EXTENSIONS or suffix in _SVG_EXTENSIONS:
-            headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
-            headers["Content-Disposition"] = "inline"
+        headers = {
+            "Content-Security-Policy": (
+                "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'; "
+                "frame-ancestors 'none'; "
+                "style-src 'unsafe-inline'; img-src data:"
+            ),
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        }
         return Response(content=data, media_type=mime, headers=headers)
 
     # --- edit ---
@@ -2705,7 +2699,7 @@ def create_ui_router(
                 f'<div class="breadcrumbs">{breadcrumbs}</div>'
                 f'<div class="error-msg">Error: {html.escape(str(exc))}</div>'
             )
-            return _page("Error", sidebar, center)
+            return render_page("Error", sidebar, center)
 
         escaped = html.escape(content)
         center = (
@@ -2789,7 +2783,7 @@ def create_ui_router(
             "</div></form>"
             "</div></div>"
         )
-        return _page(
+        return render_page(
             f"Edit {path}", sidebar, center, right, mode="edit", path=path,
             hide_edit=read_only,
         )
@@ -2815,10 +2809,11 @@ def create_ui_router(
             f'<a href="/ui/browse/" class="btn btn-cancel">{_icon("x")} Cancel</a>'
             "</div></form>"
         )
-        return _page("New Document", sidebar, center)
+        return render_page("New Document", sidebar, center)
 
     # --- save (handles both create and edit) ---
     @router.post("/ui/save")
+    @guard_write
     async def ui_save(request: Request, path: str = Form(...), content: str = Form(...)):
         """Save file content (create or update)."""
         if read_only:
@@ -2827,7 +2822,7 @@ def create_ui_router(
         try:
             is_new = not filesystem.file_exists(path)
             filesystem.write_file(path, content)
-            emit(CONTENT_CREATED if is_new else CONTENT_UPDATED, path)
+            emit_event(CONTENT_CREATED if is_new else CONTENT_UPDATED, path)
         except Exception as exc:
             logger.error(f"UI save error: {exc}")
             # Fall back to edit page with error shown via redirect
@@ -2836,6 +2831,7 @@ def create_ui_router(
 
     # --- move / rename ---
     @router.post("/ui/move/{path:path}")
+    @guard_write
     async def ui_move(path: str, destination: str = Form(...)):
         """Move/rename a file and redirect to the new location."""
         if read_only:
@@ -2844,7 +2840,7 @@ def create_ui_router(
         destination = destination.strip("/")
         try:
             filesystem.move_file(path, destination)
-            emit(CONTENT_MOVED, destination, source_path=path)
+            emit_event(CONTENT_MOVED, destination, source_path=path)
         except Exception as exc:
             logger.error(f"UI move error: {exc}")
             return RedirectResponse(url=f"/ui/browse/{path}", status_code=303)
@@ -2852,6 +2848,7 @@ def create_ui_router(
 
     # --- delete ---
     @router.post("/ui/delete/{path:path}")
+    @guard_write
     async def ui_delete(path: str):
         """Delete a file and redirect to parent directory."""
         if read_only:
@@ -2862,7 +2859,7 @@ def create_ui_router(
             parent = ""
         try:
             filesystem.delete_file(path)
-            emit(CONTENT_DELETED, path)
+            emit_event(CONTENT_DELETED, path)
         except Exception as exc:
             logger.error(f"UI delete error: {exc}")
         return RedirectResponse(url=f"/ui/browse/{parent}", status_code=303)

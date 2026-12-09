@@ -1,84 +1,57 @@
-# Stash-MCP Plugin
+# Stash-MCP for Claude Code
 
-Connect Claude to a [Stash-MCP](https://github.com/dylanturn/Stash-MCP) content store with smart workflows, transaction safety, and auto-bootstrapped usage patterns.
+The plugin connects Claude Code to a running Stash-MCP server and installs the `stash-mcp-usage` skill. The skill covers finding documents, editing with version checks and using the tools available on each server.
 
-## What This Plugin Does
+## Install and connect
 
-Stash-MCP is a file-backed documentation server that exposes content through MCP tools — 21+ tools for reading, writing, searching, and versioning files on disk. This plugin bundles three things:
+Start a Stash server or obtain its MCP endpoint from your operator. For a local checkout, `docker compose up -d` starts the default service on loopback. [Server setup](../../README.md#quick-start)
 
-1. **MCP server connection** — pre-configured HTTP transport to a running Stash-MCP instance
-2. **Usage skill** — teaches Claude efficient navigation patterns, surgical editing, transaction safety, and semantic search strategy
-3. **Behavioral hooks** — enforce best practices automatically:
-   - **Auto-bootstrap** — reads deployment-specific conventions from `.stash/SKILL.md` on session start
-   - **Transaction orphan check** — verifies no stale transactions exist before starting new ones
-   - **Edit-over-overwrite guard** — prompts Claude to prefer targeted edits over full file replacement
+1. Set `STASH_MCP_URL` in the environment that launches Claude Code. Supply the **complete MCP endpoint**, including `/mcp`. For an authenticated deployment, use its public HTTPS URL.
 
-## Setup
+   ```bash
+   export STASH_MCP_URL=https://stash.example.org/mcp
+   ```
 
-### 1. Run a Stash-MCP Server
+   For the default unauthenticated local server, use `http://localhost:8000/mcp`.
 
-The plugin connects to a running Stash-MCP instance over HTTP. Start one with Docker:
+2. In Claude Code, add the marketplace and install the plugin.
 
-```bash
-docker run -d \
-  -p 8000:8000 \
-  -v /path/to/your/content:/data/content \
-  -e STASH_SEARCH_ENABLED=true \
-  -e STASH_GIT_TRACKING=true \
-  ghcr.io/dylanturn/stash-mcp:latest
+   ```text
+   /plugin marketplace add dylanturn/Stash-MCP
+   /plugin install stash-mcp@stash-mcp-marketplace
+   ```
+
+   To try an unmerged checkout, add its local repository path as the marketplace in the first command.
+
+3. Open `/mcp` in Claude Code and select the plugin's Stash connection. If the deployment uses OAuth, authenticate with the configured identity provider. Deployments that require a pre-registered native client may need client-specific configuration from the operator. [OAuth setup](../../README.md#optional-oauth-for-http-clients)
+
+## Connect with an MCP API key
+
+For a key-only server or a headless client, configure a single HTTP connection that sends the key in the bearer header. The bundled plugin connection accepts a URL and provides no custom header. Choose the client-configured connection for this setup. To keep the usage guide in Claude Code, install the entire [skill directory](skills/stash-mcp-usage/) under `~/.claude/skills/stash-mcp-usage/` on its own, including `references/`.
+
+Have your secret manager supply `STASH_MCP_API_KEY` to the client process. The following private MCP configuration lets Claude Code expand the environment variable when connecting. The file contains only the placeholder.
+
+```json
+{
+  "mcpServers": {
+    "stash": {
+      "type": "http",
+      "url": "https://stash.example.org/mcp",
+      "headers": {
+        "Authorization": "Bearer ${STASH_MCP_API_KEY}"
+      }
+    }
+  }
+}
 ```
 
-Or with Docker Compose — see the [Stash-MCP README](https://github.com/dylanturn/Stash-MCP) for full configuration options.
+Start Claude Code with `claude --mcp-config /path/to/private-mcp.json`. Keys authenticate MCP requests on the HTTPS endpoint. In a key-only deployment, the content REST API and browser UI are closed. When OAuth and API keys are both enabled, signed-in users can manage their own keys at `/ui/api-keys`. Operators can issue and revoke keys with the local CLI. [Server API key setup](../../README.md#mcp-api-keys)
 
-### 2. Set the Environment Variable
+## Available capabilities
 
-The plugin needs to know where your Stash-MCP instance is running:
+Use the tools the connected server advertises. Every deployment supports browsing and reading. A read-only server omits content writes and transaction tools. Semantic search appears when the server has a search engine. Git history tools require a Git backend. A writable, Git-tracked server provides transaction tools for editing. The local stdio server remains a separate connection option for clients with filesystem access. [Connection options](../../README.md#connecting-mcp-clients)
 
-```
-STASH_MCP_URL=http://localhost:8000
-```
-
-Set this in your environment or in your Claude configuration. The plugin appends `/mcp` to this URL for the MCP transport endpoint.
-
-### 3. (Optional) Create a Deployment-Specific Skill
-
-The plugin includes a server-universal skill that covers tool patterns and workflows. For deployment-specific conventions (your directory layout, templates, naming patterns), create a `.stash/SKILL.md` file inside your content store:
-
-```bash
-mkdir -p /path/to/your/content/.stash
-```
-
-Then create `.stash/SKILL.md` with your conventions. The SessionStart hook automatically reads this file at the beginning of each session. See the [Stash-MCP documentation](https://github.com/dylanturn/Stash-MCP) for a template.
-
-## Components
-
-| Component | Description |
-|-----------|-------------|
-| **MCP Server** (`stash`) | HTTP connection to Stash-MCP at `$STASH_MCP_URL/mcp` |
-| **Skill** (`stash-mcp-usage`) | Server-universal guide: tool workflows, SHA concurrency, search strategy, anti-patterns |
-| **Hook** (SessionStart) | Auto-reads `.stash/SKILL.md` from the content store on session start |
-| **Hook** (PreToolUse: transaction) | Checks for orphaned transactions before `start_content_transaction` |
-| **Hook** (PreToolUse: overwrite) | Prompts Claude to prefer `edit_content` over `overwrite_content` |
-
-## Environment Variables
-
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `STASH_MCP_URL` | Yes | Base URL of your Stash-MCP instance (e.g., `http://localhost:8000`) |
-
-## Architecture
-
-This plugin provides the **connection and behavioral layer**. The content-specific layer lives inside the content store itself:
-
-```
-Plugin (installed in Claude)          Content Store (on disk)
-├── .mcp.json (connection)            ├── .stash/
-├── skills/ (universal patterns)      │   └── SKILL.md (deployment conventions)
-└── hooks/ (behavioral guardrails)    ├── your-docs/
-                                      └── ...
-```
-
-The plugin teaches Claude *how* to use Stash-MCP efficiently. The `.stash/SKILL.md` in the content store teaches Claude *your specific* conventions for that store. The SessionStart hook bridges the two by auto-loading the deployment-specific skill.
+A store can provide its own directory layout, templates and naming conventions in `.stash/SKILL.md`. The plugin's session-start hook reminds Claude to read it when starting a Stash task. The tool-use hooks remind Claude to keep the transaction ID and to use a targeted edit for partial-file changes.
 
 ## License
 

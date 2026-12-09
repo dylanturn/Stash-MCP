@@ -37,6 +37,7 @@ RUN uv sync --frozen --no-dev --extra ${SEARCH_EXTRA}
 
 # Create persistent data directories
 RUN mkdir -p /data/content /data/.stash-index /data/models
+RUN install -d -m 0700 /data/.stash-mcp-keys
 
 # Set environment variables
 ENV STASH_CONTENT_ROOT=/data/content

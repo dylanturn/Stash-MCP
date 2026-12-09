@@ -1,7 +1,7 @@
 """Tests for MCP server implementation."""
 
-import json
 import hashlib
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -109,7 +109,7 @@ async def test_resource_mime_types(mcp_server):
 async def test_resource_templates(mcp_server):
     """Test that resource template is registered."""
     templates = await mcp_server.get_resource_templates()
-    assert "stash://{path}" in templates
+    assert "stash://{path*}" in templates
 
 
 async def test_read_resource_via_template(mcp_server):
@@ -118,6 +118,49 @@ async def test_read_resource_via_template(mcp_server):
     resource = await mcp_server.get_resource("stash://README.md")
     content = resource.fn()
     assert content == "# Root README"
+
+
+async def test_git_worktree_file_excluded_from_mcp_tools_and_resources(temp_fs):
+    from fastmcp import Client
+    from mcp.shared.exceptions import McpError
+
+    temp_fs.write_file("guide.md", "Public guide")
+    marker = temp_fs.content_dir / ".git"
+    marker.write_text("gitdir: example-worktree", encoding="utf-8")
+
+    async with Client(create_mcp_server(temp_fs)) as client:
+        normal = await client.read_resource("stash://guide.md")
+        assert normal[0].text == "Public guide"
+        with pytest.raises(McpError):
+            await client.read_resource("stash://.git")
+
+        result = await client.call_tool("read_content_batch", {"paths": [".git", "guide.md"]})
+        blocked, allowed = result.data["results"]
+        assert blocked["error"] and blocked["content"] is None
+        assert allowed["error"] is None and allowed["content"] == "Public guide"
+
+
+async def test_live_resource_list_omits_relocated_git_metadata(temp_fs):
+    from fastmcp import Client
+    from mcp.shared.exceptions import McpError
+
+    temp_fs.write_file("README.md", "# Public guide")
+    temp_fs.write_file("catalog/README.md", "# Old catalog title")
+    # Leave Git tracking off: this server registered both resources at startup.
+    async with Client(create_mcp_server(temp_fs)) as client:
+        assert {item.description for item in await client.list_resources()} == {
+            "Public guide", "Old catalog title",
+        }
+        subprocess.run(
+            ["git", "init", "-q", "--separate-git-dir", temp_fs.content_dir / "catalog",
+             temp_fs.content_dir], check=True,
+        )
+        visible = await client.list_resources()
+        assert [(item.name, item.description) for item in visible] == [
+            ("README.md", "Public guide"),
+        ]
+        with pytest.raises(McpError):
+            await client.read_resource("stash://catalog/README.md")
 
 
 # --- Tool tests ---
@@ -141,14 +184,7 @@ async def test_list_tools(mcp_server):
     assert "inspect_content_structure" in tool_names
     assert "inspect_content_structure_batch" in tool_names
     assert "find_content" in tool_names
-
-
-def test_manifest_lists_find_content_tool():
-    """Test manifest tool metadata includes find_content."""
-    manifest_path = Path(__file__).resolve().parents[1] / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    tool_names = [tool["name"] for tool in manifest["tools"]]
-    assert "find_content" in tool_names
+    assert "inspect_content_links" in tool_names
 
 
 async def test_create_content_tool(temp_fs, mock_context):
@@ -813,52 +849,50 @@ async def test_move_content_batch_no_notification_for_non_readme(temp_fs, mock_c
     mock_context.send_resource_list_changed.assert_not_awaited()
 
 
-async def test_move_content_batch_emits_events(temp_fs, mock_context):
+async def test_move_content_batch_emits_events(temp_fs, mock_context, event_listener):
     """Test move_content_batch emits CONTENT_MOVED events for each file."""
     temp_fs.write_file("a.txt", "A")
     temp_fs.write_file("b.txt", "B")
     mcp = create_mcp_server(temp_fs)
     tool = await mcp.get_tool("move_content_batch")
-    with patch("stash_mcp.mcp_server.emit") as mock_emit:
-        await tool.run({
-            "moves": [
-                MoveOperation(source_path="a.txt", dest_path="moved_a.txt"),
-                MoveOperation(source_path="b.txt", dest_path="moved_b.txt"),
-            ],
-        })
-    assert mock_emit.call_count == 2
-    mock_emit.assert_any_call("content_moved", "moved_a.txt", source_path="a.txt")
-    mock_emit.assert_any_call("content_moved", "moved_b.txt", source_path="b.txt")
+    await tool.run({
+        "moves": [
+            MoveOperation(source_path="a.txt", dest_path="moved_a.txt"),
+            MoveOperation(source_path="b.txt", dest_path="moved_b.txt"),
+        ],
+    })
+    assert event_listener.call_count == 2
+    event_listener.assert_any_call("content_moved", "moved_a.txt", source_path="a.txt")
+    event_listener.assert_any_call("content_moved", "moved_b.txt", source_path="b.txt")
 
 
-async def test_tools_emit_events(mcp_server, temp_fs, mock_context):
+async def test_tools_emit_events(mcp_server, temp_fs, mock_context, event_listener):
     """Test that MCP tools emit events via the event bus."""
-    with patch("stash_mcp.mcp_server.emit") as mock_emit:
-        # Test create
-        tool = await mcp_server.get_tool("create_content")
-        await tool.run({"path": "evt.md", "content": "event test"})
-        mock_emit.assert_called_with("content_created", "evt.md")
+    # Test create
+    tool = await mcp_server.get_tool("create_content")
+    await tool.run({"path": "evt.md", "content": "event test"})
+    event_listener.assert_called_with("content_created", "evt.md")
 
-        mock_emit.reset_mock()
+    event_listener.reset_mock()
 
-        # Test overwrite (existing file)
-        tool = await mcp_server.get_tool("overwrite_content")
-        await tool.run({"path": "evt.md", "content": "updated", "sha": _sha("event test")})
-        mock_emit.assert_called_with("content_updated", "evt.md")
+    # Test overwrite (existing file)
+    tool = await mcp_server.get_tool("overwrite_content")
+    await tool.run({"path": "evt.md", "content": "updated", "sha": _sha("event test")})
+    event_listener.assert_called_with("content_updated", "evt.md")
 
-        mock_emit.reset_mock()
+    event_listener.reset_mock()
 
-        # Test move
-        tool = await mcp_server.get_tool("move_content")
-        await tool.run({"source_path": "evt.md", "dest_path": "evt2.md"})
-        mock_emit.assert_called_with("content_moved", "evt2.md", source_path="evt.md")
+    # Test move
+    tool = await mcp_server.get_tool("move_content")
+    await tool.run({"source_path": "evt.md", "dest_path": "evt2.md"})
+    event_listener.assert_called_with("content_moved", "evt2.md", source_path="evt.md")
 
-        mock_emit.reset_mock()
+    event_listener.reset_mock()
 
-        # Test delete
-        tool = await mcp_server.get_tool("delete_content")
-        await tool.run({"path": "evt2.md", "sha": _sha("updated")})
-        mock_emit.assert_called_with("content_deleted", "evt2.md")
+    # Test delete
+    tool = await mcp_server.get_tool("delete_content")
+    await tool.run({"path": "evt2.md", "sha": _sha("updated")})
+    event_listener.assert_called_with("content_deleted", "evt2.md")
 
 
 # --- edit_content tests ---
@@ -977,16 +1011,15 @@ async def test_edit_content_sends_resource_updated_for_readme(mcp_server, temp_f
     mock_context.session.send_resource_updated.assert_not_awaited()
 
 
-async def test_edit_content_emits_event(mcp_server, temp_fs, mock_context):
+async def test_edit_content_emits_event(mcp_server, temp_fs, mock_context, event_listener):
     """Test edit_content emits CONTENT_UPDATED event."""
-    with patch("stash_mcp.mcp_server.emit") as mock_emit:
-        tool = await mcp_server.get_tool("edit_content")
-        await tool.run({
-            "file_path": "README.md",
-            "sha": _sha("# Root README"),
-            "edits": [EditOperation(old_string="Root", new_string="Evt")],
-        })
-        mock_emit.assert_called_with("content_updated", "README.md")
+    tool = await mcp_server.get_tool("edit_content")
+    await tool.run({
+        "file_path": "README.md",
+        "sha": _sha("# Root README"),
+        "edits": [EditOperation(old_string="Root", new_string="Evt")],
+    })
+    event_listener.assert_called_with("content_updated", "README.md")
 
 
 # --- edit_content_batch tests ---
@@ -1109,26 +1142,11 @@ async def test_edit_content_batch_returns_per_file_results(mcp_server, temp_fs, 
 # --- Agent-guidance tests: error messages, schema descriptions, instructions ---
 
 
-class _StubGit:
-    """Minimal git backend stand-in for transaction-wrapped servers."""
-
-    def commit(self, message, author=None):
-        pass
-
-    def reset_hard(self):
-        pass
-
-    def push(self, remote, branch):
-        pass
-
-
 def _txn_server(tmpdir: Path):
-    """Create a transaction-gated MCP server over a temp filesystem."""
-    from stash_mcp.transactions import TransactionManager
+    from tests.test_transactions import _make_tm
 
-    git = _StubGit()
-    tm = TransactionManager(FileSystem(tmpdir), git)
-    return create_mcp_server(tm, git_backend=git)
+    tm, _ = _make_tm(tmpdir)
+    return create_mcp_server(tm, git_backend=tm.git)
 
 
 async def test_create_content_existing_file_error_names_real_tools(
@@ -1820,3 +1838,469 @@ async def test_find_content_invalid_path_prefix(temp_fs):
     tool = await mcp.get_tool("find_content")
     with pytest.raises(ValueError):
         await tool.run({"pattern": "x", "path_prefix": "../escape"})
+
+
+# --- link tools: inspect_content_links and move/delete link reporting ---
+
+
+@pytest.fixture
+def linked_fs(temp_fs):
+    """A small store whose documents reference each other."""
+    temp_fs.write_file("index.md", "# Home\n\n[guide](docs/guide.md) ![logo](img/logo.png)")
+    temp_fs.write_file("docs/guide.md", "# Guide\n\n[home](../index.md) [notes](notes.md)")
+    temp_fs.write_file("docs/notes.md", "No heading. [guide](guide.md) [gone](missing.md)")
+    temp_fs.write_file("img/logo.png", "png")
+    return temp_fs
+
+
+async def test_inspect_content_links_incoming_and_outgoing(linked_fs):
+    tool = await create_mcp_server(linked_fs).get_tool("inspect_content_links")
+    data = _find_data(await tool.run({"path": "docs/guide.md"}))
+    assert data == {
+        "path": "docs/guide.md",
+        "exists": True,
+        "incoming": [
+            {"path": "docs/notes.md", "title": None, "kind": "link"},
+            {"path": "index.md", "title": "Home", "kind": "link"},
+        ],
+        "outgoing": [
+            {"path": "docs/notes.md", "kind": "link", "exists": True},
+            {"path": "index.md", "kind": "link", "exists": True},
+        ],
+        "incoming_count": 2,
+        "outgoing_count": 2,
+        "truncated": False,
+        "unscanned_files": [],
+        "unscanned_count": 0,
+    }
+
+
+async def test_inspect_content_links_flags_broken_and_embedded(linked_fs):
+    tool = await create_mcp_server(linked_fs).get_tool("inspect_content_links")
+    notes = _find_data(await tool.run({"path": "/docs/./notes.md"}))
+    assert notes["path"] == "docs/notes.md"
+    assert {"path": "docs/missing.md", "kind": "link", "exists": False} in notes["outgoing"]
+    logo = _find_data(await tool.run({"path": "img/logo.png"}))
+    assert logo["incoming"] == [{"path": "index.md", "title": "Home", "kind": "embed"}]
+    assert logo["outgoing"] == []
+
+
+async def test_inspect_content_links_missing_file_lists_dangling_references(linked_fs):
+    tool = await create_mcp_server(linked_fs).get_tool("inspect_content_links")
+    data = _find_data(await tool.run({"path": "docs/missing.md"}))
+    assert data["exists"] is False
+    assert [link["path"] for link in data["incoming"]] == ["docs/notes.md"]
+
+
+async def test_inspect_content_links_rejects_directories_and_escapes(linked_fs):
+    from stash_mcp.filesystem import InvalidPathError
+
+    tool = await create_mcp_server(linked_fs).get_tool("inspect_content_links")
+    with pytest.raises(ValueError, match="is a directory"):
+        await tool.run({"path": "docs"})
+    with pytest.raises(InvalidPathError):
+        await tool.run({"path": "../outside.md"})
+
+
+async def test_inspect_content_links_truncates_long_lists(temp_fs):
+    temp_fs.write_file("hub.md", "# Hub")
+    for i in range(205):
+        temp_fs.write_file(f"spokes/s{i:03d}.md", "[hub](../hub.md)")
+    tool = await create_mcp_server(temp_fs).get_tool("inspect_content_links")
+    data = _find_data(await tool.run({"path": "hub.md"}))
+    assert len(data["incoming"]) == 200
+    assert data["incoming_count"] == 205
+    assert data["truncated"] is True
+
+
+async def test_move_content_reports_broken_links(linked_fs, mock_context):
+    tool = await create_mcp_server(linked_fs).get_tool("move_content")
+    result = await tool.run({"source_path": "docs/guide.md", "dest_path": "archive/guide.md"})
+    text = result.content[0].text
+    assert text.startswith("Moved: docs/guide.md -> archive/guide.md")
+    assert "3 links broken by this move" in text
+    # Other files still pointing at the old path.
+    assert "- docs/notes.md: links to 'docs/guide.md', now at 'archive/guide.md'" in text
+    assert "- index.md: links to 'docs/guide.md', now at 'archive/guide.md'" in text
+    # The moved file's own relative link to a sibling it left behind...
+    assert "- archive/guide.md: its link to 'docs/notes.md' no longer resolves" in text
+    # ...but not '../index.md', which resolves the same from the new folder.
+    assert "its link to 'index.md'" not in text
+
+
+async def test_move_content_without_broken_links_is_unchanged(linked_fs, mock_context):
+    tool = await create_mcp_server(linked_fs).get_tool("move_content")
+    linked_fs.write_file("loose.md", "# Loose")
+    result = await tool.run({"source_path": "loose.md", "dest_path": "kept/loose.md"})
+    assert result.content[0].text == "Moved: loose.md -> kept/loose.md"
+
+
+async def test_move_content_directory_reports_only_links_it_broke(linked_fs, mock_context):
+    tool = await create_mcp_server(linked_fs).get_tool("move_content_directory")
+    data = _find_data(await tool.run({"source_path": "docs", "dest_path": "guides"}))
+    assert data["files_moved"] == 2
+    assert data["link_check"] == "complete"
+    assert "unscanned_files" not in data
+    # guide.md <-> notes.md are relative links between files that moved
+    # together, and guide.md -> ../index.md still resolves: none are reported.
+    assert data["broken_links"] == [
+        {"file": "index.md", "old_target": "docs/guide.md", "new_target": "guides/guide.md"},
+    ]
+    assert "broken_links_total" not in data
+
+
+async def test_move_content_directory_reports_links_to_the_moved_folder(
+    linked_fs, mock_context
+):
+    linked_fs.write_file("toc.md", "[all docs](docs/) and [browse](/ui/browse/docs/)")
+    tool = await create_mcp_server(linked_fs).get_tool("move_content_directory")
+    data = _find_data(await tool.run({"source_path": "docs/", "dest_path": "guides"}))
+    assert {"file": "toc.md", "old_target": "docs", "new_target": "guides"} in (
+        data["broken_links"]
+    )
+
+
+async def test_move_content_batch_reports_broken_links(linked_fs, mock_context):
+    tool = await create_mcp_server(linked_fs).get_tool("move_content_batch")
+    data = _find_data(await tool.run({
+        "moves": [
+            MoveOperation(source_path="img/logo.png", dest_path="assets/logo.png"),
+            MoveOperation(source_path="docs/notes.md", dest_path="docs/journal.md"),
+        ],
+    }))
+    assert [r["result"] for r in data["results"]] == ["ok", "ok"]
+    assert data["broken_links"] == [
+        {"file": "docs/guide.md", "old_target": "docs/notes.md",
+         "new_target": "docs/journal.md"},
+        {"file": "index.md", "old_target": "img/logo.png", "new_target": "assets/logo.png"},
+    ]
+
+
+async def test_move_content_directory_caps_broken_links(temp_fs, mock_context):
+    for i in range(55):
+        temp_fs.write_file(f"old/f{i:02d}.md", f"# {i}")
+        temp_fs.write_file(f"refs/r{i:02d}.md", f"[f](../old/f{i:02d}.md)")
+    tool = await create_mcp_server(temp_fs).get_tool("move_content_directory")
+    data = _find_data(await tool.run({"source_path": "old", "dest_path": "new"}))
+    assert len(data["broken_links"]) == 50
+    assert data["broken_links_total"] == 55
+
+
+async def test_delete_content_reports_dangling_references(linked_fs, mock_context):
+    tool = await create_mcp_server(linked_fs).get_tool("delete_content")
+    content = linked_fs.read_file("docs/guide.md")
+    result = await tool.run({"path": "docs/guide.md", "sha": _sha(content)})
+    text = result.content[0].text
+    assert text.startswith("Deleted: docs/guide.md")
+    assert (
+        "2 files still reference the deleted file and now have dangling links: "
+        "docs/notes.md, index.md"
+    ) in text
+
+
+async def test_delete_content_without_references_is_unchanged(linked_fs, mock_context):
+    tool = await create_mcp_server(linked_fs).get_tool("delete_content")
+    content = linked_fs.read_file("index.md")
+    linked_fs.write_file("docs/guide.md", "# Guide")
+    result = await tool.run({"path": "index.md", "sha": _sha(content)})
+    assert result.content[0].text == "Deleted: index.md"
+
+
+async def test_move_content_batch_checks_after_the_link_scan(linked_fs, mock_context):
+    """A destination created while the link scan runs must abort the whole batch."""
+    from stash_mcp.links import LinkIndex
+
+    class _RacingIndex(LinkIndex):
+        def snapshot(self):
+            # Another request lands while this one is waiting on the scan.
+            linked_fs.write_file("taken.md", "someone else's file")
+            return super().snapshot()
+
+    mcp = create_mcp_server(linked_fs, link_index=_RacingIndex(linked_fs))
+    tool = await mcp.get_tool("move_content_batch")
+    with pytest.raises(ValueError, match="Destination already exists: taken.md"):
+        await tool.run({
+            "moves": [
+                MoveOperation(source_path="index.md", dest_path="home.md"),
+                MoveOperation(source_path="docs/notes.md", dest_path="taken.md"),
+            ],
+        })
+    assert linked_fs.file_exists("index.md")
+    assert not linked_fs.file_exists("home.md")
+    assert linked_fs.read_file("taken.md") == "someone else's file"
+
+
+async def test_move_succeeds_when_link_scan_fails(linked_fs, mock_context):
+    from stash_mcp.links import LinkIndex
+
+    class _FailingIndex(LinkIndex):
+        def snapshot(self):
+            raise OSError("scan failed")
+
+    mcp = create_mcp_server(linked_fs, link_index=_FailingIndex(linked_fs))
+    tool = await mcp.get_tool("move_content_batch")
+    data = _find_data(await tool.run({
+        "moves": [MoveOperation(source_path="index.md", dest_path="home.md")],
+    }))
+    # The move happened, and the result says the link check did not.
+    assert data == {
+        "results": [{"source": "index.md", "destination": "home.md", "result": "ok"}],
+        "link_check": "unavailable",
+    }
+    assert linked_fs.file_exists("home.md")
+
+    directory = await mcp.get_tool("move_content_directory")
+    data = _find_data(await directory.run({"source_path": "docs", "dest_path": "guides"}))
+    assert data["link_check"] == "unavailable"
+    assert "broken_links" not in data
+
+    single = await mcp.get_tool("move_content")
+    result = await single.run({"source_path": "home.md", "dest_path": "start.md"})
+    text = result.content[0].text
+    assert text.startswith("Moved: home.md -> start.md")
+    assert "Links were not checked" in text
+
+
+async def test_delete_says_when_links_were_not_checked(linked_fs, mock_context):
+    from stash_mcp.links import LinkIndex
+
+    class _FailingIndex(LinkIndex):
+        def backlinks(self, path):
+            raise OSError("scan failed")
+
+    mcp = create_mcp_server(linked_fs, link_index=_FailingIndex(linked_fs))
+    tool = await mcp.get_tool("delete_content")
+    content = linked_fs.read_file("docs/guide.md")
+    result = await tool.run({"path": "docs/guide.md", "sha": _sha(content)})
+    text = result.content[0].text
+    assert text.startswith("Deleted: docs/guide.md")
+    assert "Links were not checked" in text
+    assert not linked_fs.file_exists("docs/guide.md")
+
+
+async def test_tools_report_documents_the_link_scan_skipped(linked_fs, mock_context):
+    """An unreadable document may hold links; results must not pass as complete."""
+    (linked_fs.content_dir / "docs" / "binary.md").write_bytes(b"\xff\xfe[x](guide.md)")
+    linked_fs.write_file("loose.md", "# Loose")
+    mcp = create_mcp_server(linked_fs)
+
+    inspect = _find_data(
+        await (await mcp.get_tool("inspect_content_links")).run({"path": "docs/guide.md"})
+    )
+    assert inspect["unscanned_files"] == ["docs/binary.md"]
+    assert inspect["unscanned_count"] == 1
+
+    result = await (await mcp.get_tool("move_content")).run(
+        {"source_path": "loose.md", "dest_path": "kept/loose.md"}
+    )
+    text = result.content[0].text
+    assert text.startswith("Moved: loose.md -> kept/loose.md")
+    assert "Link check incomplete: 1 document could not be scanned" in text
+    assert "docs/binary.md" in text
+
+    batch = _find_data(await (await mcp.get_tool("move_content_batch")).run({
+        "moves": [MoveOperation(source_path="kept/loose.md", dest_path="loose.md")],
+    }))
+    assert batch["link_check"] == "partial"
+    assert batch["broken_links"] == []
+    assert batch["unscanned_files"] == ["docs/binary.md"]
+
+    # The unscanned document moves with its folder and is named by its new path.
+    directory = _find_data(await (await mcp.get_tool("move_content_directory")).run(
+        {"source_path": "docs", "dest_path": "guides"}
+    ))
+    assert directory["link_check"] == "partial"
+    assert directory["unscanned_files"] == ["guides/binary.md"]
+
+    content = linked_fs.read_file("loose.md")
+    result = await (await mcp.get_tool("delete_content")).run(
+        {"path": "loose.md", "sha": _sha(content)}
+    )
+    text = result.content[0].text
+    assert text.startswith("Deleted: loose.md")
+    assert "Link check incomplete" in text
+    assert "guides/binary.md" in text
+
+
+async def test_link_tools_work_with_transactions(tmp_path, mock_context):
+    from stash_mcp.git_backend import GitBackend
+
+    mcp = _txn_server(tmp_path)
+    fs = FileSystem(tmp_path)
+    fs.write_file("a.md", "# A")
+    fs.write_file("b.md", "[a](a.md)")
+    GitBackend(tmp_path).commit("Seed linked files")
+    await (await mcp.get_tool("start_content_transaction")).run({})
+    result = await (await mcp.get_tool("move_content")).run(
+        {"source_path": "a.md", "dest_path": "moved/a.md"}
+    )
+    assert "- b.md: links to 'a.md', now at 'moved/a.md'" in result.content[0].text
+    data = _find_data(
+        await (await mcp.get_tool("inspect_content_links")).run({"path": "moved/a.md"})
+    )
+    assert data["incoming"] == []
+    await (await mcp.get_tool("abort_content_transaction")).run({})
+    assert fs.file_exists("a.md")
+
+
+async def test_server_instructions_mention_link_tools(mcp_server):
+    assert "inspect_content_links" in mcp_server.instructions
+
+
+async def test_git_tools_read_canonical_content_paths(tmp_path):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+
+    from stash_mcp.git_backend import GitBackend
+    from tests.test_transactions import _init_repo
+
+    _init_repo(tmp_path)
+    fs = FileSystem(tmp_path)
+    fs.write_file("guides/[v1].md", "initial\n")
+    backend = GitBackend(tmp_path)
+    backend.commit("Add versioned guide")
+    fs.write_file("guides/[v1].md", "updated\n")
+    (tmp_path / "guide.md").symlink_to("guides/[v1].md")
+    async with Client(create_mcp_server(fs, git_backend=backend)) as client:
+        history = await client.call_tool("log_content", {"path": "./guide.md"})
+        assert "Add versioned guide" in history.content[0].text
+        diff = await client.call_tool("diff_content", {"path": "/guide.md", "ref": "HEAD"})
+        assert "+updated" in diff.content[0].text
+        with pytest.raises(ToolError, match="Select a file"):
+            await client.call_tool("diff_content", {"path": "guides", "ref": "HEAD"})
+        blame = await client.call_tool("blame_content", {"path": "guide.md"})
+        assert "updated" in blame.content[0].text
+
+
+async def test_public_mcp_batch_retries_if_git_publishes_between_files(tmp_path, monkeypatch):
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError
+
+    from stash_mcp.git_backend import GitBackend
+    from stash_mcp.publication_guard import advance_generation
+    from tests.test_transactions import _init_repo
+
+    _init_repo(tmp_path)
+    fs = FileSystem(tmp_path)
+    fs.write_file("guide.md", "second file")
+    server = create_mcp_server(fs, git_backend=GitBackend(tmp_path))
+    read = fs.read_file
+
+    def read_during_publication(path):
+        if path == "guide.md":
+            advance_generation(tmp_path / ".git")
+        return read(path)
+
+    args = {"paths": ["README.md", "guide.md"]}
+    async with Client(server) as client:
+        with monkeypatch.context() as during:
+            during.setattr(fs, "read_file", read_during_publication)
+            with pytest.raises(ToolError, match="Retry the read"):
+                await client.call_tool("read_content_batch", args)
+        retried = await client.call_tool("read_content_batch", args)
+        assert [item["content"] for item in retried.data["results"]] == ["# Test\n", "second file"]
+
+
+async def test_two_http_sessions_see_only_their_own_draft(tmp_path, monkeypatch, event_listener):
+    import asyncio
+    import socket
+
+    import uvicorn
+    from fastmcp import Client
+    from mcp.shared.exceptions import McpError
+
+    from stash_mcp.config import Config
+    from stash_mcp.main import create_app
+    from tests.test_transactions import _init_repo
+
+    _init_repo(tmp_path)
+    monkeypatch.setattr(Config, "CONTENT_DIR", tmp_path)
+    monkeypatch.setattr(Config, "GIT_TRACKING", True)
+    monkeypatch.setattr(Config, "METRICS_ENABLED", False)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
+        server = uvicorn.Server(uvicorn.Config(create_app(), log_level="error", ws="none"))
+        serving = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            async with asyncio.timeout(15):
+                while not server.started:
+                    if serving.done():
+                        await serving
+                    await asyncio.sleep(0.01)
+
+            async with Client(url) as owner, Client(url) as reader:
+                await owner.call_tool("start_content_transaction")
+                status = (await owner.call_tool("list_content_transactions")).data
+                tid = status["transaction_id"]
+                await owner.call_tool("create_content", {
+                    "path": "draft/README.md", "content": "# Private Guide\n[Home](../README.md)",
+                })
+                await owner.call_tool("overwrite_content", {
+                    "path": "README.md", "sha": _sha("# Test\n"), "content": "# Private Root",
+                })
+
+                private = {r.name: r.description for r in await owner.list_resources()}
+                public = {r.name: r.description for r in await reader.list_resources()}
+                assert private == {"README.md": "Private Root", "draft/README.md": "Private Guide"}
+                assert public == {"README.md": "Test"}
+                assert (await owner.read_resource("stash://draft/README.md"))[0].text.startswith(
+                    "# Private Guide"
+                )
+                assert (await reader.read_resource("stash://README.md"))[0].text == "# Test\n"
+                with pytest.raises(McpError):
+                    await reader.read_resource("stash://draft/README.md")
+                for client, count in ((owner, 1), (reader, 0)):
+                    links = await client.call_tool("inspect_content_links", {"path": "README.md"})
+                    assert links.data["incoming_count"] == count
+                for client, private_draft in ((owner, True), (reader, False)):
+                    batch = await client.call_tool(
+                        "read_content_batch", {"paths": ["README.md", "draft/README.md"]}
+                    )
+                    assert bool(batch.data["results"][1]["error"]) != private_draft
+                    diff = await client.call_tool(
+                        "diff_content", {"path": "/README.md", "ref": "HEAD"}
+                    )
+                    assert ("+# Private Root" in diff.content[0].text) == private_draft
+                assert (tmp_path / "README.md").read_text() == "# Test\n"
+                event_listener.assert_not_called()
+
+                await owner.call_tool("commit_content_transaction", {
+                    "transaction_id": tid, "message": "Publish guide",
+                })
+                assert {r.name for r in await reader.list_resources()} == private.keys()
+                assert (await reader.read_resource("stash://README.md"))[0].text == "# Private Root"
+                assert event_listener.call_count == 2
+                event_listener.assert_any_call("content_updated", "README.md")
+                event_listener.assert_any_call("content_created", "draft/README.md")
+        finally:
+            server.should_exit = True
+            await serving
+
+
+async def test_stdio_transaction_abort_keeps_public_tree_intact(tmp_path):
+    import sys
+
+    from fastmcp import Client
+    from fastmcp.client.transports import StdioTransport
+
+    from tests.test_transactions import _init_repo
+
+    _init_repo(tmp_path)
+    transport = StdioTransport(
+        command=sys.executable, args=["-m", "stash_mcp.server"],
+        cwd=str(Path(__file__).resolve().parents[1]), keep_alive=False,
+        env={"STASH_CONTENT_ROOT": str(tmp_path), "STASH_GIT_TRACKING": "true",
+             "STASH_METRICS_ENABLED": "false"},
+    )
+    async with Client(transport) as client:
+        await client.call_tool("start_content_transaction")
+        await client.call_tool("create_content", {"path": "note.md", "content": "draft"})
+        result = await client.call_tool("read_content", {"path": "note.md"})
+        assert result.data["content"] == "draft"
+        assert not (tmp_path / "note.md").exists()
+        await client.call_tool("abort_content_transaction")
+        assert not (tmp_path / "note.md").exists()
+        listed = await client.call_tool("list_content", {"recursive": True})
+        assert "note.md" not in listed.content[0].text

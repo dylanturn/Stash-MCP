@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from stash_mcp.api import create_api
@@ -86,6 +87,29 @@ class TestUIHome:
 
 class TestUIBrowse:
     """Tests for /ui/browse/ routes."""
+
+    @pytest.mark.parametrize("route", ["api/content", "ui/raw", "ui/browse", "ui/edit"])
+    def test_content_routes_exclude_git_metadata(self, tmp_path, route):
+        fs = FileSystem(tmp_path)
+        fs.write_file("guide.md", "Public guide")
+        admin = tmp_path / "project" / ".git"
+        admin.mkdir(parents=True)
+        metadata = admin / "note.md"
+        metadata.write_text("Internal fixture text", encoding="utf-8")
+        (tmp_path / "alias.md").symlink_to(metadata)
+        app = create_api(fs)
+        app.include_router(create_ui_router(fs))
+
+        with TestClient(app) as client:
+            normal = client.get(f"/{route}/guide.md")
+            assert normal.status_code == 200
+            assert "Public guide" in normal.text
+            for path in ["project/.git/note.md", "alias.md"]:
+                response = client.get(f"/{route}/{path}")
+                assert "Internal fixture text" not in response.text
+                assert response.status_code in (400, 403, 404) or (
+                    response.status_code == 200 and 'class="error-msg"' in response.text
+                )
 
     def test_browse_root_lists_files(self, ui_client):
         """GET /ui/browse/ shows root directory listing."""
@@ -331,11 +355,13 @@ class TestUIActivity:
         with TemporaryDirectory() as tmpdir:
             fs = FileSystem(Path(tmpdir), include_patterns=["*.md"])
             fs.write_file("visible.md", "visible")
+            fs.create_directory("folder.md")
             app = create_api(fs)
             app.include_router(create_ui_router(fs, git_backend=_HistoryGitBackend()))
             client = TestClient(app)
 
             assert client.get("/ui/history/visible.md").status_code == 200
+            assert client.get("/ui/history/folder.md?revision=abcdef1").status_code == 404
             assert client.get("/ui/history/.secret.md").status_code == 404
             assert client.get("/ui/history/excluded.txt").status_code == 404
             assert client.get("/ui/history/%2E%2E/outside.md").status_code == 404
@@ -519,6 +545,177 @@ class TestUIMove:
         assert 'name="destination"' in body
 
 
+class TestUIBacklinks:
+    """Tests for the "Referenced By" section of the file view."""
+
+    @pytest.fixture
+    def client(self, tmp_path):
+        fs = FileSystem(tmp_path)
+        fs.write_file("mockups/board.html", "<html><body>board</body></html>")
+        fs.write_file(
+            "docs/plan & scope.md",
+            '# Plan "A" & B\n\n```stash-embed\nsrc: /mockups/board.html\n```\n',
+        )
+        fs.write_file("index.md", "# Home\n\n[board](mockups/board.html)")
+        fs.write_file("lonely.md", "# Lonely\n\nNothing links here.")
+        app = create_api(fs)
+        app.include_router(create_ui_router(fs))
+        client = TestClient(app)
+        client.fs = fs
+        return client
+
+    def test_lists_referencing_pages(self, client):
+        body = client.get("/ui/browse/mockups/board.html").text
+        assert "Referenced By" in body
+        assert '<span class="backlinks-count">2</span>' in body
+        assert '<details class="meta-accordion" id="backlinks" open>' in body
+        # Title and path are escaped; the href is URL-encoded.
+        assert 'href="/ui/browse/docs/plan%20%26%20scope.md"' in body
+        assert '<span class="backlink-title">Plan &quot;A&quot; &amp; B</span>' in body
+        assert '<span class="backlink-path">docs/plan &amp; scope.md</span>' in body
+        assert 'href="/ui/browse/index.md"' in body
+        # Only the stash-embed reference is tagged as an embed.
+        assert body.count('<span class="backlink-kind">embed</span>') == 1
+        # Sits above the metadata accordion.
+        assert body.index("Referenced By") < body.index("Document Metadata")
+
+    def test_embed_source_with_url_characters_is_listed(self, client):
+        """The viewer reads a stash-embed src literally; so must the backlinks."""
+        client.fs.write_file("mockups/board#1.html", "<html><body>hash board</body></html>")
+        client.fs.write_file(
+            "hash.md", '# Hash\n\n```stash-embed\nsrc: "/mockups/board#1.html"\n```\n'
+        )
+        assert "hash board" in client.get("/ui/browse/hash.md").text
+        body = client.get("/ui/browse/mockups/board%231.html").text
+        assert '<span class="backlinks-count">1</span>' in body
+        assert 'href="/ui/browse/hash.md"' in body
+
+    def test_collapsed_when_nothing_references_the_page(self, client):
+        body = client.get("/ui/browse/lonely.md").text
+        assert '<details class="meta-accordion" id="backlinks">' in body
+        assert '<span class="backlinks-count">0</span>' in body
+        assert "No other pages reference this one." in body
+
+    def test_reflects_edits_without_restart(self, client):
+        client.fs.write_file("lonely.md", "# Lonely\n\nNow see [home](index.md).")
+        body = client.get("/ui/browse/index.md").text
+        assert '<span class="backlinks-count">1</span>' in body
+        assert 'href="/ui/browse/lonely.md"' in body
+
+    def test_directories_have_no_backlinks_section(self, client):
+        assert "Referenced By" not in client.get("/ui/browse/docs").text
+
+    def test_links_to_the_document_map(self, client):
+        body = client.get("/ui/browse/docs/plan & scope.md").text
+        assert 'href="/ui/map?focus=docs/plan%20%26%20scope.md"' in body
+
+
+class TestUIMap:
+    """Tests for the document map page."""
+
+    @staticmethod
+    def _client(fs):
+        app = create_api(fs)
+        app.include_router(create_ui_router(fs))
+        return TestClient(app)
+
+    @staticmethod
+    def _graph(body):
+        import json
+
+        start = body.index('StashMap.render(document.getElementById("map-root"),')
+        payload = body[body.index("{", start):]
+        graph, end = json.JSONDecoder().raw_decode(payload)
+        options = payload[end:payload.index(");", end)]
+        return graph, options
+
+    def test_sidebar_links_to_the_map(self, ui_client):
+        assert 'href="/ui/map"' in ui_client.get("/ui/browse/").text
+
+    def test_renders_graph_data_and_stats(self, tmp_path):
+        fs = FileSystem(tmp_path)
+        fs.write_file("index.md", "# Home\n\n[a](docs/a.md) ![logo](logo.png)")
+        fs.write_file("docs/a.md", "# A\n\n[home](../index.md)")
+        fs.write_file("docs/orphan.md", "# Orphan")
+        fs.write_file("logo.png", "x")
+        response = self._client(fs).get("/ui/map")
+        assert response.status_code == 200
+        body = response.text
+        assert "3 pages \u00b7 3 links \u00b7 1 unlinked" in body
+        assert "vendor/stash-map.js" in body
+        graph, options = self._graph(body)
+        assert [n["path"] for n in graph["nodes"]] == [
+            "docs/a.md", "docs/orphan.md", "index.md", "logo.png",
+        ]
+        assert len(graph["edges"]) == 3
+        assert options == ',{focus:"",listId:"map-list"}'
+
+    def test_focus_is_passed_to_the_map_and_selected_in_the_tree(self, tmp_path):
+        fs = FileSystem(tmp_path)
+        fs.write_file("docs/a.md", "# A")
+        body = self._client(fs).get("/ui/map", params={"focus": "docs/a.md"}).text
+        _, options = self._graph(body)
+        assert options == ',{focus:"docs/a.md",listId:"map-list"}'
+        assert 'class="tree-file selected"' in body
+
+    def test_data_cannot_break_out_of_the_script(self, tmp_path):
+        fs = FileSystem(tmp_path)
+        fs.write_file(
+            "a.html",
+            "<title>&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;</title>"
+            '<a href="b.md">b</a>',
+        )
+        fs.write_file("b.md", "# B")
+        body = self._client(fs).get("/ui/map", params={"focus": "</script>x"}).text
+        assert "</script><script>alert(1)" not in body
+        assert "</script>x" not in body
+        graph, _ = self._graph(body.replace("<\\/", "</"))
+        assert graph["nodes"][0]["title"] == "</script><script>alert(1)</script>"
+
+    def test_lists_pages_and_links_as_plain_html(self, tmp_path):
+        """The canvas is unreadable to assistive technology; the list is not."""
+        fs = FileSystem(tmp_path)
+        fs.write_file("index.md", "# Home\n\n[a](docs/a & b.md) ![logo](logo.png)")
+        fs.write_file("docs/a & b.md", '# A "quoted" <b>\n\n[home](../index.md)')
+        fs.write_file("docs/orphan.md", "No heading here.")
+        fs.write_file("logo.png", "x")
+        body = self._client(fs).get("/ui/map").text
+        start = body.index('<details class="map-list" id="map-list">')
+        listing = body[start:body.index("</details>", start)]
+        assert "<summary>Pages and links as a list (4)</summary>" in listing
+
+        # Every page is a real link, labelled with its title and path.
+        assert (
+            '<a class="map-list-page" href="/ui/browse/index.md">Home</a> '
+            '<span class="map-list-path">index.md</span>'
+        ) in listing
+        assert 'href="/ui/browse/docs/a%20%26%20b.md">A &quot;quoted&quot;</a>' in listing
+        assert '<span class="map-list-path">docs/a &amp; b.md</span>' in listing
+
+        # Both directions are listed, with embeds marked.
+        home = listing[listing.index('href="/ui/browse/index.md">Home</a> <span'):]
+        home = home[:home.index("</ul></li>")]
+        assert '<span class="map-list-label">Links to (2):</span>' in home
+        assert 'aria-label="A &quot;quoted&quot;, docs/a &amp; b.md"' in home
+        assert (
+            'aria-label="logo.png, logo.png" title="logo.png">logo.png</a> '
+            '<span class="map-list-kind">(embed)</span>'
+        ) in home
+        assert '<span class="map-list-label">Linked from (1):</span>' in home
+
+        # Unlinked pages say so rather than showing empty lists.
+        orphan = listing[listing.index('href="/ui/browse/docs/orphan.md">orphan.md</a>'):]
+        assert "No links to or from this page." in orphan[:orphan.index("</ul></li>")]
+
+    def test_empty_stash_shows_a_message(self, tmp_path):
+        fs = FileSystem(tmp_path)
+        fs.write_file("data.json", "{}")
+        body = self._client(fs).get("/ui/map").text
+        assert "No markdown or HTML documents to map yet." in body
+        assert "StashMap.render" not in body
+        assert 'id="map-list"' not in body
+
+
 class TestUIMarkdown:
     """Tests for markdown rendering."""
 
@@ -664,12 +861,12 @@ class TestUIEmbed:
         assert "src" in body and "field" in body
 
     def test_embed_src_with_dotdot_segments_is_normalized(self):
-        """A `src` with `..` segments that stays inside the content root should
-        normalize cleanly — no `/ui/raw/plans/../reports/...`-style URLs end
-        up in the rendered output (brittle for caches and path-based
-        middleware)."""
+        """Resolve the HTML path and its local image relative to their own directories."""
         with TemporaryDirectory() as tmpdir:
             fs = FileSystem(Path(tmpdir))
+            image = fs.content_dir / "reports/images/foo.png"
+            image.parent.mkdir(parents=True)
+            image.write_bytes(b"local image")
             fs.write_file(
                 "reports/q2.html",
                 "<body><div id=\"a\"><img src=\"images/foo.png\"></div></body>",
@@ -684,9 +881,10 @@ class TestUIEmbed:
             app.include_router(create_ui_router(fs))
             body = TestClient(app).get("/ui/browse/plans/draft.md").text
 
-        # Resolved URL is clean — no `..` segment leaks through.
-        assert 'src="/ui/raw/reports/images/foo.png"' in body
-        assert ".." not in body.split("embedded-html")[1].split("</div>")[0]
+        frame = BeautifulSoup(body, "html.parser").select_one(".embedded-html iframe")
+        assert frame["title"] == "reports/q2.html"
+        child = BeautifulSoup(frame["srcdoc"], "html.parser")
+        assert child.img["src"] == "data:image/png;base64,bG9jYWwgaW1hZ2U="
 
     def test_static_url_caches_mtime(self):
         """`_static_url` should stat each asset at most once per process —
@@ -787,348 +985,41 @@ def html_embed_client():
 
 
 class TestUIEmbedHTML:
-    """Tests for HTML fragment embedding via ```stash-embed```."""
+    """HTML fragments keep their authored structure inside a separate document."""
+
+    def child(self, client, name):
+        page = BeautifulSoup(client.get("/ui/browse/plans/" + name + ".md").text, "html.parser")
+        frame = page.select_one(".embedded-html iframe")
+        assert frame["sandbox"] == ["allow-scripts"]
+        return BeautifulSoup(frame["srcdoc"], "html.parser")
 
     def test_embed_html_by_id_selector(self, html_embed_client):
-        body = html_embed_client.get("/ui/browse/plans/with_selector.md").text
-        assert "embedded-html" in body
-        # Selector kept #risks and its contents.
-        assert "Risks</h2>" in body
-        assert "backfill throughput" in body
-        # Other sections were excluded.
-        assert "Summary</h2>" not in body
-        assert "Things are on track" not in body
+        child = self.child(html_embed_client, "with_selector")
+        assert child.select_one("#risks h2").get_text() == "Risks"
+        assert "backfill throughput" in child.get_text()
+        assert not child.select_one("#summary")
 
     def test_embed_html_compound_selector(self, html_embed_client):
-        body = html_embed_client.get("/ui/browse/plans/class_selector.md").text
-        assert "embedded-html" in body
-        assert "backfill throughput" in body
-        assert "region drift" in body
-        # Headings outside the selector are gone.
-        assert "Risks</h2>" not in body
+        child = self.child(html_embed_client, "class_selector")
+        assert [item.get_text() for item in child.select("li")] == [
+            "backfill throughput", "region drift"
+        ]
+        assert not child.h2
 
     def test_embed_html_without_selector_returns_body(self, html_embed_client):
-        import re as _re
-        body = html_embed_client.get("/ui/browse/plans/no_selector.md").text
-        match = _re.search(
-            r'<div class="embedded-html[^"]*">(.*?)</div>\s*<', body, _re.DOTALL,
-        )
-        assert match, "embedded-html block not found"
-        embed_inner = match.group(1)
-        # All three sections present when no selector filters them.
-        assert "Summary</h2>" in embed_inner
-        assert "Risks</h2>" in embed_inner
-        # We return body's *contents*, not the <body> tag itself.
-        assert "<body" not in embed_inner
+        child = self.child(html_embed_client, "no_selector")
+        assert [node["id"] for node in child.select("section")] == ["summary", "risks", "links"]
 
     def test_embed_html_no_match_shows_error(self, html_embed_client):
         body = html_embed_client.get("/ui/browse/plans/no_match.md").text
-        assert "Embed error" in body
-        assert "no elements" in body
-        assert "#ghost" in body
+        assert "Embed error" in body and "no elements" in body and "#ghost" in body
 
     def test_embed_type_override_forces_html(self, html_embed_client):
-        body = html_embed_client.get("/ui/browse/plans/type_override.md").text
-        assert "embedded-html" in body
-        assert "forced" in body
+        assert self.child(html_embed_client, "type_override").select_one("#note").text == "forced"
 
     def test_embed_ambiguous_src_without_type_errors(self, html_embed_client):
         body = html_embed_client.get("/ui/browse/plans/ambiguous.md").text
-        assert "Embed error" in body
-        assert "could not determine embed type" in body
-
-    def test_embed_html_rewrites_root_selectors_to_scope(self):
-        """`body { color }` in the source should become `:scope { color }` so
-        it applies to the embed wrapper, not to a (nonexistent) <body> inside
-        the embed. Other selectors also get a `:scope ` prefix to gain
-        class-level specificity (see test_embed_html_boosts_selector_specificity)."""
-        with TemporaryDirectory() as tmpdir:
-            fs = FileSystem(Path(tmpdir))
-            fs.write_file(
-                "src.html",
-                "<!DOCTYPE html><html><head>"
-                "<style>"
-                "body { color: #1e1e2e; font-family: serif; }"
-                "html, body { margin: 0; }"
-                ":root { --accent: red; }"
-                ".body-text { color: blue; }"
-                "p body { not-a-real-rule: 1; }"
-                "</style></head><body>"
-                "<section id=\"a\">hi</section>"
-                "</body></html>",
-            )
-            fs.write_file("host.md", "```stash-embed\nsrc: /src.html\nselector: \"#a\"\n```\n")
-            app = create_api(fs)
-            app.include_router(create_ui_router(fs))
-            body = TestClient(app).get("/ui/browse/host.md").text
-
-        # Root selectors got rewritten to :scope.
-        assert ":scope { color: #1e1e2e; font-family: serif; }" in body
-        assert ":scope, :scope { margin: 0; }" in body
-        assert ":scope { --accent: red; }" in body
-        # Non-root selectors get the specificity-boost prefix; the `body`
-        # substring inside class names and non-leading positions is preserved.
-        assert ":scope .body-text { color: blue; }" in body
-        assert ":scope p body { not-a-real-rule: 1; }" in body
-
-    def test_embed_html_emits_host_style_reset(self):
-        """A reset block forces text-bearing elements to revert host styles so
-        rules like `.markdown-body th { background }` and `.markdown-body code
-        { background }` don't bleed into the embed. The reset uses `all: revert`
-        with specificity (0,1,1) — ties host's `.markdown-body <el>` rules and
-        wins by source order. Source class rules (0,2,0+) still override it."""
-        with TemporaryDirectory() as tmpdir:
-            fs = FileSystem(Path(tmpdir))
-            fs.write_file(
-                "src.html",
-                "<head><style>body { color: green; } h2 { margin-top: 0; } "
-                ".metric { color: red; }</style></head>"
-                "<body><section id=\"a\"><h2>x</h2></section></body>",
-            )
-            fs.write_file("host.md", "```stash-embed\nsrc: /src.html\nselector: \"#a\"\n```\n")
-            app = create_api(fs)
-            app.include_router(create_ui_router(fs))
-            body = TestClient(app).get("/ui/browse/host.md").text
-
-        # Reset is present and uses `all: revert`.
-        reset_idx = body.find(":scope h1, :scope h2")
-        source_h2_idx = body.find(":scope h2 { margin-top: 0; }")
-        source_root_idx = body.find(":scope { color: green; }")
-        assert reset_idx >= 0
-        assert "all: revert" in body
-        # Reset comes before the source's own rules so source wins by order.
-        assert source_h2_idx > reset_idx
-        assert source_root_idx > reset_idx
-        # The reset covers common host-bleed elements: headings, lists, tables,
-        # code blocks, inline emphasis.
-        for token in ["h1", "h2", "h3", "p", "a", "li", "th", "td",
-                      "blockquote", "code", "pre", "strong"]:
-            assert f":scope {token}" in body
-
-    def test_embed_html_emits_reset_even_without_source_styles(self):
-        """A source with no <style> block still needs the reset so host
-        markdown rules like `.markdown-body code { background: #181825 }`
-        don't leak through to bare HTML snippets."""
-        with TemporaryDirectory() as tmpdir:
-            fs = FileSystem(Path(tmpdir))
-            fs.write_file(
-                "snippet.html",
-                "<div id=\"note\">Use <code>x</code> here.</div>",
-            )
-            fs.write_file(
-                "host.md",
-                "```stash-embed\nsrc: /snippet.html\nselector: \"#note\"\n```\n",
-            )
-            app = create_api(fs)
-            app.include_router(create_ui_router(fs))
-            body = TestClient(app).get("/ui/browse/host.md").text
-
-        # Even with no <style> in the source, the @scope block + reset is emitted.
-        assert "<style>@scope (.embed-" in body
-        assert "all: revert" in body
-        assert ":scope code" in body
-
-    def test_embed_html_boosts_selector_specificity(self):
-        """Every non-root selector gets a `:scope ` prefix so source rules tie
-        with host rules like `.markdown-body h2 { color: ... }` and win on
-        source order. Without this, naked `h2 { ... }` in the source has
-        specificity (0,0,1) and loses to the host's (0,1,1)."""
-        with TemporaryDirectory() as tmpdir:
-            fs = FileSystem(Path(tmpdir))
-            fs.write_file(
-                "src.html",
-                "<head><style>"
-                "h2 { color: green; }"
-                "section.callout { background: yellow; }"
-                ".metric { font-weight: 700; }"
-                "</style></head><body>"
-                "<section id=\"a\" class=\"callout\"><h2>hi</h2></section>"
-                "</body>",
-            )
-            fs.write_file("host.md", "```stash-embed\nsrc: /src.html\nselector: \"#a\"\n```\n")
-            app = create_api(fs)
-            app.include_router(create_ui_router(fs))
-            body = TestClient(app).get("/ui/browse/host.md").text
-
-        assert ":scope h2 { color: green; }" in body
-        assert ":scope section.callout { background: yellow; }" in body
-        assert ":scope .metric { font-weight: 700; }" in body
-
-    def test_embed_html_styled_source(self):
-        """Standalone test: source with <style> emits a scoped @scope block."""
-        with TemporaryDirectory() as tmpdir:
-            fs = FileSystem(Path(tmpdir))
-            fs.write_file(
-                "src.html",
-                "<!DOCTYPE html><html><head>"
-                "<style>section { border-left: 3px solid red; } "
-                ".callout { background: yellow; }</style>"
-                "</head><body>"
-                "<section id=\"a\" class=\"callout\">hello</section>"
-                "</body></html>",
-            )
-            fs.write_file(
-                "host.md",
-                "```stash-embed\nsrc: /src.html\nselector: \"#a\"\n```\n",
-            )
-            app = create_api(fs)
-            app.include_router(create_ui_router(fs))
-            body = TestClient(app).get("/ui/browse/host.md").text
-
-        # The fragment is present.
-        assert "hello" in body
-        # The source's <style> rules were copied across, with :scope prefix.
-        assert ":scope section { border-left: 3px solid red" in body
-        assert ":scope .callout { background: yellow" in body
-        # And they were wrapped in an @scope rule keyed to this embed.
-        assert "@scope (.embed-" in body
-        # The fragment carries the matching scope class on its wrapper.
-        import re as _re
-        scope_match = _re.search(r"@scope \(\.(embed-[a-f0-9]+)\)", body)
-        assert scope_match
-        scope_class = scope_match.group(1)
-        assert f'class="embedded-html {scope_class}"' in body
-
-    def test_embed_html_preserves_functional_pseudo_classes(self):
-        """Selector lists inside `:is(...)`, `:not(...)`, `:where(...)`,
-        `[attr="a,b"]` etc. must NOT be split on their inner commas. A naive
-        `s.split(",")` would shred `:is(h1, h2)` into `:is(h1` and `h2)`,
-        producing invalid CSS."""
-        with TemporaryDirectory() as tmpdir:
-            fs = FileSystem(Path(tmpdir))
-            fs.write_file(
-                "src.html",
-                "<head><style>"
-                ":is(h1, h2, h3) { color: green; }"
-                ":not(.x, .y) { padding: 0; }"
-                ":where(article, section) p { line-height: 1.5; }"
-                "[data-tag=\"a,b\"] { display: none; }"
-                "li:nth-child(2n+1 of .ok, .also-ok) { background: blue; }"
-                "</style></head>"
-                "<body><section id=\"a\">hi</section></body>",
-            )
-            fs.write_file(
-                "host.md",
-                "```stash-embed\nsrc: /src.html\nselector: \"#a\"\n```\n",
-            )
-            app = create_api(fs)
-            app.include_router(create_ui_router(fs))
-            body = TestClient(app).get("/ui/browse/host.md").text
-
-        # Inner commas preserved; functional pseudo-classes not fractured.
-        assert ":scope :is(h1, h2, h3) { color: green; }" in body
-        assert ":scope :not(.x, .y) { padding: 0; }" in body
-        assert ":scope :where(article, section) p { line-height: 1.5; }" in body
-        assert ':scope [data-tag="a,b"] { display: none; }' in body
-        assert ":scope li:nth-child(2n+1 of .ok, .also-ok) { background: blue; }" in body
-        # Negative checks: no fragments from a bad comma split.
-        assert ":scope h2, h3)" not in body
-        assert ":scope .y)" not in body
-
-    def test_embed_html_preserves_keyframes(self):
-        """`@keyframes` step lists (`0%`, `from`, `to`) are NOT CSS selectors —
-        they must not be prefixed with `:scope` or the animation breaks."""
-        with TemporaryDirectory() as tmpdir:
-            fs = FileSystem(Path(tmpdir))
-            fs.write_file(
-                "src.html",
-                "<head><style>"
-                "@keyframes fade { 0% { opacity: 0; } 100% { opacity: 1; } }"
-                "@-webkit-keyframes slide { from { left: 0; } to { left: 10px; } }"
-                ".box { animation: fade 1s; }"
-                "</style></head>"
-                "<body><section id=\"a\"><div class=\"box\">hi</div></section></body>",
-            )
-            fs.write_file(
-                "host.md",
-                "```stash-embed\nsrc: /src.html\nselector: \"#a\"\n```\n",
-            )
-            app = create_api(fs)
-            app.include_router(create_ui_router(fs))
-            body = TestClient(app).get("/ui/browse/host.md").text
-
-        # Keyframe step lists pass through unchanged — no `:scope` prefix
-        # injected into `0%`, `100%`, `from`, `to`.
-        assert "0% { opacity: 0; }" in body
-        assert "100% { opacity: 1; }" in body
-        assert "from { left: 0; }" in body
-        assert "to { left: 10px; }" in body
-        assert ":scope 0%" not in body
-        assert ":scope from " not in body
-        assert ":scope to " not in body
-        # The keyframes at-rule prelude itself is also intact.
-        assert "@keyframes fade" in body
-        assert "@-webkit-keyframes slide" in body
-        # Non-keyframe selectors still get scoped.
-        assert ":scope .box" in body
-
-    def test_embed_html_strips_scripts(self):
-        """`<script>` elements and `on*` event handlers from embedded HTML are
-        stripped so they can't execute in the host document's origin (standalone
-        `.html` views run in a sandboxed iframe; embeds inject directly)."""
-        with TemporaryDirectory() as tmpdir:
-            fs = FileSystem(Path(tmpdir))
-            fs.write_file(
-                "src.html",
-                "<body>"
-                "<script>window.pwned = 1;</script>"
-                "<div id=\"a\" onclick=\"alert(1)\" onmouseover=\"x()\">"
-                "<a href=\"javascript:alert(2)\">bad</a>"
-                "<a href=\"/safe\">good</a>"
-                "</div></body>",
-            )
-            fs.write_file(
-                "host.md",
-                "```stash-embed\nsrc: /src.html\nselector: \"#a\"\n```\n",
-            )
-            app = create_api(fs)
-            app.include_router(create_ui_router(fs))
-            body = TestClient(app).get("/ui/browse/host.md").text
-
-        # Isolate the embed wrapper — the host UI has its own onclick handlers
-        # on sidebar buttons, so we can't assert against the whole page.
-        import re as _re
-        m = _re.search(r'<div class="embedded-html[^"]*">(.*?)</div>', body, _re.DOTALL)
-        assert m, "embedded-html wrapper not found"
-        embed = m.group(1)
-
-        # No <script>, no event handler attrs, no javascript: URL.
-        assert "window.pwned" not in body
-        assert "<script" not in embed
-        assert "onclick" not in embed
-        assert "onmouseover" not in embed
-        assert "javascript:alert" not in embed
-        # But the safe link and surrounding content are kept.
-        assert 'href="/safe"' in embed
-        assert ">good<" in embed
-
-    def test_embed_html_rewrites_relative_urls_to_source_dir(self):
-        """Relative `src`/`href` inside an embedded fragment must resolve
-        relative to the *source HTML's* directory, not the embedding markdown's
-        directory. Otherwise `<img src="images/foo.png">` in `reports/q2.html`
-        embedded from `plans/draft.md` points at `/ui/raw/plans/images/foo.png`."""
-        with TemporaryDirectory() as tmpdir:
-            fs = FileSystem(Path(tmpdir))
-            fs.write_file(
-                "reports/q2.html",
-                "<body><div id=\"a\">"
-                "<img src=\"images/foo.png\">"
-                "<a href=\"sibling.html\">sib</a>"
-                "</div></body>",
-            )
-            fs.write_file(
-                "plans/draft.md",
-                "```stash-embed\nsrc: /reports/q2.html\nselector: \"#a\"\n```\n",
-            )
-            app = create_api(fs)
-            app.include_router(create_ui_router(fs))
-            body = TestClient(app).get("/ui/browse/plans/draft.md").text
-
-        # img src rewritten under reports/, not plans/.
-        assert 'src="/ui/raw/reports/images/foo.png"' in body
-        assert "/ui/raw/plans/images/" not in body
-        # anchor href rewritten under reports/ via /ui/browse/.
-        assert 'href="/ui/browse/reports/sibling.html"' in body
+        assert "Embed error" in body and "could not determine embed type" in body
 
 
 class TestUIEmbedOpenAPIYamlOverride:

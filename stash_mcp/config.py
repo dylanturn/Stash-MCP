@@ -3,6 +3,7 @@
 import importlib.util
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def _parse_content_paths(raw: str | None) -> list[str] | None:
@@ -24,6 +25,25 @@ def _parse_content_paths(raw: str | None) -> list[str] | None:
     return patterns if patterns else None
 
 
+def _allowed_browser_origins(value: str) -> tuple[str, ...]:
+    origins = []
+    for entry in value.split(","):
+        origin = entry.strip().removesuffix("/")
+        if not origin:
+            continue
+        parsed = urlsplit(origin)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or origin != f"{parsed.scheme}://{parsed.netloc}"
+            or "*" in origin
+        ):
+            raise ValueError("STASH_ALLOWED_ORIGINS requires exact HTTP(S) origins")
+        origins.append(origin)
+    return tuple(origins)
+
+
 class Config:
     """Server configuration."""
 
@@ -36,6 +56,7 @@ class Config:
     # Server settings
     HOST: str = os.getenv("STASH_HOST", "0.0.0.0")
     PORT: int = int(os.getenv("STASH_PORT", "8000"))
+    ALLOWED_ORIGINS = _allowed_browser_origins(os.getenv("STASH_ALLOWED_ORIGINS", ""))
     LOG_LEVEL: str = os.getenv("STASH_LOG_LEVEL", "info")
 
     # Content path patterns - glob-based filtering for file discovery
@@ -47,6 +68,9 @@ class Config:
     SERVER_NAME: str = os.getenv("STASH_SERVER_NAME", "stash-mcp")
     READ_ONLY: bool = os.getenv("STASH_READ_ONLY", "false").lower() == "true"
     SERVER_VERSION: str = "0.1.0"
+    # Largest decoded file upload_content accepts. Uploads travel base64-encoded
+    # inside a JSON-RPC message, so the wire size is ~4/3 of this.
+    MAX_UPLOAD_BYTES: int = int(os.getenv("STASH_MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
 
     # Search settings
     SEARCH_ENABLED: bool = os.getenv("STASH_SEARCH_ENABLED", "false").lower() == "true"

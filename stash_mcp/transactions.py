@@ -1,15 +1,15 @@
-"""Transaction management for Stash-MCP.
-
-Provides :class:`TransactionManager`, which wraps a :class:`~.filesystem.FileSystem`
-instance and gates all mutating operations behind an active write transaction.
-Only one transaction may be active at a time (globally) and it is owned by a
-single MCP session identified by its session object identity.
-"""
+"""Session-owned write transactions over private Git worktrees."""
 
 import asyncio
+import inspect
 import logging
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
+
+from .filesystem import FileSystem
 
 logger = logging.getLogger(__name__)
 
@@ -18,298 +18,386 @@ class TransactionError(Exception):
     """Raised when a transaction operation is invalid."""
 
 
+def session_key(ctx) -> str:
+    """Opaque per-session key, independent of reusable Python IDs and HTTP credentials."""
+    session = ctx.session
+    key = getattr(session, "_stash_transaction_session_key", None)
+    if not isinstance(key, str):
+        key = str(uuid.uuid4())
+        session._stash_transaction_session_key = key
+    return key
+
+
 def _get_current_session_id() -> str | None:
-    """Return the calling MCP session's identity string, or *None*.
+    from fastmcp.server.context import _current_context
 
-    Reads the current FastMCP :class:`Context` from its context-variable so
-    the caller does not need to pass a session reference explicitly.
-    """
+    ctx = _current_context.get()
+    if ctx is None:
+        return None
     try:
-        from fastmcp.server.context import _current_context
-
-        ctx = _current_context.get()
-        return str(id(ctx.session))
-    except Exception:
+        return session_key(ctx)
+    except (AttributeError, RuntimeError):
         return None
 
 
+@dataclass
+class _Publication:
+    transaction_id: str
+    sha: str
+    remote: str | None
+    branch: str | None
+    push_pending: bool
+    implicit_retry: bool = True
+
+    def matches_retry(self, transaction_id: str | None) -> bool:
+        if transaction_id is None:
+            return self.implicit_retry
+        return transaction_id == self.transaction_id
+
+
 class TransactionManager:
-    """Wraps a :class:`~.filesystem.FileSystem` with transaction-gated writes.
-
-    Read methods delegate directly to the inner filesystem without any
-    additional checks.  All mutating methods require an active transaction
-    owned by the calling session; if none exists they raise
-    :class:`TransactionError`.
-
-    Only one transaction may be held at a time.  Callers that attempt to
-    start a transaction while another is active will wait up to
-    ``lock_wait`` seconds before receiving a "try again" error.
-
-    Transactions automatically abort (hard-reset) after ``timeout`` seconds
-    to prevent orphaned locks.
-    """
+    """One writer at a time. Only its MCP session can see or change its draft."""
 
     def __init__(self, fs, git) -> None:
         self.fs = fs
         self.git = git
-        self._lock: asyncio.Lock = asyncio.Lock()
+        self._lock = asyncio.Lock()
         self._active_session: str | None = None
         self._active_id: str | None = None
-        self._timeout_task: asyncio.Task | None = None
-        self._timeout_seconds: int = 0
+        self._draft = None
+        self._draft_fs: FileSystem | None = None
+        self._phase = "idle"
+        self._operation: asyncio.Task | None = None
+        self._timer: asyncio.TimerHandle | None = None
+        self._timeout_seconds = 0
+        self._deadline = 0.0
         self._pause_sync: Callable[[], None] | None = None
         self._resume_sync: Callable[[], None] | None = None
+        self._on_publish: Callable | None = None
+        self._closing = False
+        self._cleanup_pending = []
+        self._publications: OrderedDict[str, _Publication] = OrderedDict()
 
-    # ------------------------------------------------------------------
-    # Sync-pause wiring
-    # ------------------------------------------------------------------
-
-    def set_sync_callbacks(
-        self,
-        pause: Callable[[], None],
-        resume: Callable[[], None],
-    ) -> None:
-        """Register callbacks that pause/resume the periodic git-sync loop."""
+    def set_sync_callbacks(self, pause: Callable[[], None], resume: Callable[[], None]) -> None:
         self._pause_sync = pause
         self._resume_sync = resume
 
-    # ------------------------------------------------------------------
-    # Transaction lifecycle
-    # ------------------------------------------------------------------
+    def set_publish_callback(self, callback: Callable) -> None:
+        """Notify observers once after the local commit, even when its push fails."""
+        self._on_publish = callback
 
-    async def start_transaction(
-        self,
-        session_id: str,
-        timeout: int,
-        lock_wait: int,
-    ) -> str:
-        """Acquire the global transaction lock and return a new UUID.
+    def _launch(self, coroutine):
+        # A cancelled request must never release the writer lock while Git's
+        # worker thread still has the checkout open. The task owns the cleanup.
+        task = asyncio.create_task(coroutine)
+        self._operation = task
+        task.add_done_callback(self._operation_finished)
+        return asyncio.shield(task)
 
-        Args:
-            session_id: Opaque identifier for the calling session.
-            timeout: Seconds before the transaction is auto-aborted.
-            lock_wait: Seconds to wait for the lock before giving up.
+    def _operation_finished(self, task: asyncio.Task) -> None:
+        if not task.cancelled():
+            task.exception()  # also observe results when the requester disconnected
+        if self._operation is task:
+            self._operation = None
 
-        Returns:
-            UUID string identifying the new transaction.
+    def _cancel_timeout(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
 
-        Raises:
-            TransactionError: If this session already holds a transaction or
-                if the lock is unavailable within *lock_wait* seconds.
-        """
+    def _reset_timeout(self) -> None:
+        self._cancel_timeout()
+        self._deadline = time.monotonic() + self._timeout_seconds
+        self._timer = asyncio.get_running_loop().call_later(
+            self._timeout_seconds, self._expire, self._active_id
+        )
+
+    def _expire(self, txn_id: str) -> None:
+        if self._active_id == txn_id and self._phase == "editing":
+            remaining = self._deadline - time.monotonic()
+            if remaining > 0:
+                self._timer = asyncio.get_running_loop().call_later(remaining, self._expire, txn_id)
+                return
+            logger.info("Discarding idle private transaction %s", txn_id)
+            self._begin_finalization("aborting")
+            # The timer has no caller to await a shield future.
+            task = asyncio.create_task(self._abort())
+            self._operation = task
+            task.add_done_callback(self._operation_finished)
+
+    def _begin_finalization(self, phase: str) -> None:
+        if self._phase != "editing":
+            raise TransactionError(f"Transaction is currently {self._phase}.")
+        self._phase = phase
+        self._cancel_timeout()
+
+    def _release(self) -> None:
+        self._cancel_timeout()
+        self._draft = None
+        self._draft_fs = None
+        self._active_id = self._active_session = None
+        self._phase = "idle"
+        try:
+            if self._resume_sync is not None:
+                self._resume_sync()
+        finally:
+            self._lock.release()
+
+    async def start_transaction(self, session_id: str, timeout: int, lock_wait: int) -> str:
+        if self._closing:
+            raise TransactionError("The server is shutting down.")
         if self._active_session == session_id:
-            raise TransactionError(
-                "A transaction is already active for this session."
-            )
-
+            raise TransactionError("A transaction is already active for this session.")
         try:
             await asyncio.wait_for(self._lock.acquire(), timeout=lock_wait)
         except TimeoutError:
-            raise TransactionError(
-                "Transaction lock unavailable, try again later."
-            )
-
-        txn_id = str(uuid.uuid4())
+            raise TransactionError("Transaction lock unavailable, try again later.") from None
+        if self._closing:
+            self._lock.release()
+            raise TransactionError("The server is shutting down.")
         self._active_session = session_id
-        self._active_id = txn_id
+        self._active_id = str(uuid.uuid4())
+        self._phase = "starting"
         self._timeout_seconds = timeout
+        return await self._launch(self._open(session_id))
 
-        if self._pause_sync is not None:
-            self._pause_sync()
-
-        self._timeout_task = asyncio.create_task(
-            self._auto_abort(timeout),
-            name=f"txn-timeout-{txn_id[:8]}",
-        )
-
-        logger.info("Transaction started: %s (session=%s)", txn_id, session_id)
-        return txn_id
+    async def _open(self, owner: str) -> str:
+        try:
+            if self._pause_sync:
+                self._pause_sync()
+            self._draft = await asyncio.to_thread(self.git.create_draft)
+            # The clone contains committed files. Its live checkout can also
+            # have local Git directory pointers that reserve some of those paths.
+            self._draft_fs = FileSystem(
+                self._draft.path, include_patterns=self.fs.include_patterns,
+                protected_checkout=self.fs,
+            )
+            previous = self._publications.get(owner)
+            if previous:
+                previous.implicit_retry = False
+            self._phase = "editing"
+            self._reset_timeout()
+            return self._active_id
+        except Exception:
+            try:
+                if self._draft is not None:
+                    await self._dispose_draft()
+            finally:
+                self._release()
+            raise
 
     async def end_transaction(
-        self,
-        session_id: str,
-        message: str,
-        author: str | None = None,
-        sync_remote: str | None = None,
-        sync_branch: str | None = None,
-    ) -> None:
-        """Stage + commit all changes and release the lock.
+        self, session_id: str, message: str, author: str | None = None,
+        sync_remote: str | None = None, sync_branch: str | None = None,
+        transaction_id: str | None = None,
+    ) -> str:
+        if session_id != self._active_session or (
+            transaction_id is not None and transaction_id != self._active_id
+        ):
+            receipt = self._publications.get(session_id)
+            if receipt is None or not receipt.matches_retry(transaction_id):
+                raise TransactionError("No active transaction for this session.")
+            if not receipt.push_pending:
+                return receipt.sha
+            if self._lock.locked() or self._closing:
+                raise TransactionError(f"Commit {receipt.sha} is local. Retry its push when idle.")
+            await self._lock.acquire()
+            return await self._launch(self._retry_push(receipt))
 
-        Args:
-            session_id: Must match the session that started the transaction.
-            message: Commit message.
-            author: Optional author string in ``"Name <email>"`` format.
-            sync_remote: If set, push to this remote after committing.
-            sync_branch: Branch to push to (required when *sync_remote* is set).
-
-        Raises:
-            TransactionError: If *session_id* does not own the active transaction.
-            RuntimeError: If the git commit or push fails.
-        """
-        self._validate_session(session_id)
-        self._cancel_timeout()
-
-        try:
-            await asyncio.to_thread(self.git.commit, message, author)
-            if sync_remote and sync_branch:
-                await asyncio.to_thread(self.git.push, sync_remote, sync_branch)
-        finally:
-            self._clear_and_release()
-
-    async def abort_transaction(self, session_id: str) -> None:
-        """Discard all uncommitted changes and release the lock.
-
-        Args:
-            session_id: Must match the session that started the transaction.
-
-        Raises:
-            TransactionError: If *session_id* does not own the active transaction.
-        """
-        self._validate_session(session_id)
-        self._cancel_timeout()
-
-        try:
-            await asyncio.to_thread(self.git.reset_hard)
-        finally:
-            self._clear_and_release()
-
-    async def _auto_abort(self, timeout: int) -> None:
-        """Abort the transaction automatically after *timeout* seconds."""
-        try:
-            await asyncio.sleep(timeout)
-        except asyncio.CancelledError:
-            return
-
-        if self._active_id is None:
-            return  # Transaction ended normally before we were scheduled
-
-        logger.warning(
-            "Transaction %s timed out; performing hard reset.", self._active_id
+        if self._phase == "publishing":
+            return await asyncio.shield(self._operation)
+        self._begin_finalization("publishing")
+        return await self._launch(
+            self._publish(session_id, message, author, sync_remote, sync_branch)
         )
+
+    async def _publish(self, owner, message, author, remote, branch) -> str:
         try:
-            await asyncio.to_thread(self.git.reset_hard)
+            sha, changes = await asyncio.to_thread(
+                self.git.publish_draft, self._draft, message, author
+            )
         except Exception as exc:
-            logger.error("Hard reset on timeout failed: %s", exc)
+            self._phase = "editing"
+            self._reset_timeout()
+            raise TransactionError(
+                f"Commit failed; the private draft is still open: {exc}"
+            ) from exc
 
-        self._clear_and_release()
+        receipt = _Publication(self._active_id, sha, remote, branch, bool(remote and branch))
+        self._publications[owner] = receipt
+        self._publications.move_to_end(owner)
+        # Bound in-memory retry receipts for disconnected sessions.
+        if len(self._publications) > 256:
+            self._publications.popitem(last=False)
+        try:
+            await self._dispose_draft()
+            if self._on_publish is not None and changes:
+                try:
+                    result = self._on_publish(changes)
+                    if inspect.isawaitable(result):
+                        await result
+                except (Exception, asyncio.CancelledError):
+                    logger.exception("Notification failed for published commit %s", sha)
+            return await self._push(receipt)
+        finally:
+            self._release()
 
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
+    async def _dispose_draft(self):
+        try:
+            await asyncio.to_thread(self.git.discard_draft, self._draft)
+        except Exception:
+            self._cleanup_pending.append(self._draft)
+            logger.exception("Unable to remove private worktree %s", self._draft.path)
 
-    def _validate_session(self, session_id: str) -> None:
-        if self._active_session != session_id:
-            raise TransactionError("No active transaction for this session.")
+    async def _push(self, receipt: _Publication) -> str:
+        if receipt.push_pending:
+            try:
+                await asyncio.to_thread(
+                    self.git.push_commit, receipt.remote, receipt.branch, receipt.sha
+                )
+            except Exception as exc:
+                raise TransactionError(
+                    f"Published commit {receipt.sha} locally. Push failed: {exc}. "
+                    "Retry commit in this session to push the same revision."
+                ) from exc
+            receipt.push_pending = False
+        return receipt.sha
 
-    def _cancel_timeout(self) -> None:
-        if self._timeout_task is not None and not self._timeout_task.done():
-            self._timeout_task.cancel()
-        self._timeout_task = None
-
-    def _clear_and_release(self) -> None:
-        self._active_session = None
-        self._active_id = None
-        self._timeout_seconds = 0
-        if self._resume_sync is not None:
-            self._resume_sync()
-        if self._lock.locked():
+    async def _retry_push(self, receipt: _Publication) -> str:
+        try:
+            return await self._push(receipt)
+        finally:
             self._lock.release()
 
-    def _reset_timeout(self) -> None:
-        """Cancel the current timeout task and start a fresh one."""
-        self._cancel_timeout()
-        if self._active_id and self._timeout_seconds > 0:
-            self._timeout_task = asyncio.create_task(
-                self._auto_abort(self._timeout_seconds),
-                name=f"txn-timeout-{self._active_id[:8]}",
-            )
+    async def abort_transaction(self, session_id: str, transaction_id: str | None = None) -> None:
+        if self._active_session != session_id or (
+            transaction_id is not None and transaction_id != self._active_id
+        ):
+            raise TransactionError("No active transaction for this session.")
+        if self._phase == "aborting":
+            await asyncio.shield(self._operation)
+            return
+        self._begin_finalization("aborting")
+        await self._launch(self._abort())
 
-    def _require_active_transaction(self) -> None:
-        """Raise :class:`TransactionError` when no transaction is active for the calling session."""
-        if self._active_id is None:
-            raise TransactionError(
-                "No active transaction. Call start_content_transaction first."
-            )
-        session_id = _get_current_session_id()
-        if session_id is not None and session_id != self._active_session:
-            raise TransactionError(
-                "No active transaction. Call start_content_transaction first."
-            )
+    async def _abort(self) -> None:
+        try:
+            await asyncio.to_thread(self.git.discard_draft, self._draft)
+        except Exception:
+            logger.exception("Unable to discard private transaction %s", self._active_id)
+            self._phase = "editing"
+            if not self._closing:
+                self._reset_timeout()
+            raise
+        self._release()
+
+    async def pull_if_idle(self, remote: str, branch: str, recursive: bool):
+        if self._closing or self._lock.locked():
+            return None
+        await self._lock.acquire()
+
+        async def pull():
+            try:
+                return await asyncio.to_thread(self.git.pull, remote, branch, recursive)
+            finally:
+                self._lock.release()
+
+        return await self._launch(pull())
+
+    async def close(self) -> None:
+        """Drain current Git work and remove only worktrees this manager created."""
+        self._closing = True
+        self._cancel_timeout()
+        if self._operation is not None:
+            try:
+                await asyncio.shield(self._operation)
+            except Exception:
+                pass  # Publication conflicts leave a draft for the cleanup below.
+        if self._phase == "editing":
+            await self.abort_transaction(self._active_session)
+        for draft in self._cleanup_pending.copy():
+            await asyncio.to_thread(self.git.discard_draft, draft)
+            self._cleanup_pending.remove(draft)
+
+    def in_private_transaction(self) -> bool:
+        return self._phase == "editing" and self._active_session == _get_current_session_id()
+
+    def current_filesystem(self) -> FileSystem:
+        if self.in_private_transaction():
+            # Reads can run in a worker thread. The event-loop timer checks
+            # this deadline itself, so no TimerHandle is touched from a worker.
+            self._deadline = time.monotonic() + self._timeout_seconds
+            return self._draft_fs
+        return self.fs
+
+    def _writer(self) -> FileSystem:
+        if not self.in_private_transaction():
+            raise TransactionError("No active transaction. Call start_content_transaction first.")
         self._reset_timeout()
+        return self._draft_fs
 
     def get_transaction_status(self, session_id: str | None = None) -> dict:
-        """Return the current transaction state.
-
-        Args:
-            session_id: Optional calling session identity.  When provided,
-                ``owned_by_current_session`` is included in the result.
-
-        Returns:
-            A dict with ``has_active_transaction`` (bool) and, when a
-            transaction is active, ``transaction_id``, ``session_id``, and
-            optionally ``owned_by_current_session``.
-        """
         if self._active_id is None:
             return {"has_active_transaction": False}
-        result: dict = {
+        result = {
             "has_active_transaction": True,
             "transaction_id": self._active_id,
             "session_id": self._active_session,
+            "phase": self._phase,
         }
         if session_id is not None:
             result["owned_by_current_session"] = self._active_session == session_id
         return result
 
-    # ------------------------------------------------------------------
-    # FileSystem delegation — reads pass through, writes are gated
-    # ------------------------------------------------------------------
-
     @property
     def content_dir(self):
-        return self.fs.content_dir
+        return self.current_filesystem().content_dir
 
     @property
     def include_patterns(self):
         return self.fs.include_patterns
 
-    # --- Read methods (unconditional) ---
-
     def _resolve_path(self, relative_path: str):
-        return self.fs._resolve_path(relative_path)
+        return self.current_filesystem()._resolve_path(relative_path)
+
+    def git_metadata_snapshot(self):
+        return self.current_filesystem().git_metadata_snapshot()
 
     def read_file(self, path: str) -> str:
-        return self.fs.read_file(path)
+        return self.current_filesystem().read_file(path)
 
-    def try_read_text(self, path: str) -> str | None:
-        return self.fs.try_read_text(path)
+    def try_read_text(self, path: str, *, discoverable_only: bool = False) -> str | None:
+        return self.current_filesystem().try_read_text(path, discoverable_only=discoverable_only)
+
+    def is_discoverable(self, path: str) -> bool:
+        return self.current_filesystem().is_discoverable(path)
+
+    def read_bytes(self, path: str) -> bytes:
+        return self.current_filesystem().read_bytes(path)
 
     def list_files(self, relative_path: str = "") -> list:
-        return self.fs.list_files(relative_path)
+        return self.current_filesystem().list_files(relative_path)
 
     def list_all_files(self, relative_path: str = "") -> list:
-        return self.fs.list_all_files(relative_path)
+        return self.current_filesystem().list_all_files(relative_path)
 
     def file_exists(self, path: str) -> bool:
-        return self.fs.file_exists(path)
-
-    # --- Write methods (require active transaction) ---
+        return self.current_filesystem().file_exists(path)
 
     def write_file(self, path: str, content: str) -> None:
-        self._require_active_transaction()
-        return self.fs.write_file(path, content)
+        self._writer().write_file(path, content)
+
+    def write_bytes(self, path: str, data: bytes) -> None:
+        self._writer().write_bytes(path, data)
 
     def delete_file(self, path: str) -> None:
-        self._require_active_transaction()
-        return self.fs.delete_file(path)
+        self._writer().delete_file(path)
 
     def move_file(self, source_path: str, dest_path: str) -> None:
-        self._require_active_transaction()
-        return self.fs.move_file(source_path, dest_path)
+        self._writer().move_file(source_path, dest_path)
 
     def move_directory(self, source_path: str, dest_path: str) -> list[tuple[str, str]]:
-        self._require_active_transaction()
-        return self.fs.move_directory(source_path, dest_path)
+        return self._writer().move_directory(source_path, dest_path)
 
     def create_directory(self, path: str) -> None:
-        self._require_active_transaction()
-        return self.fs.create_directory(path)
+        self._writer().create_directory(path)

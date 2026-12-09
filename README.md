@@ -27,7 +27,7 @@
 ## Features
 
 - **Centralized knowledge store** — One place to stash documentation, notes, specs, and reference material that any connected agent can access
-- **File-first design** — Files on disk are the source of truth. No database layer. Inspect, edit, or manage content directly on the filesystem
+- **File-first design** — Files on disk are the source of truth for content. Inspect, edit, or manage content directly on the filesystem
 - **MCP native** — Content is exposed as MCP resources (read path) and MCP tools (write path), so agents can both consume and update documentation
 - **Rich rendering** — Markdown with Mermaid diagrams, syntax-highlighted code, and a built-in OpenAPI viewer for `.json` specs
 - **Semantic search** *(opt-in)* — Vector-based search across all stashed content; local embeddings run on ONNX Runtime (no PyTorch/CUDA in the image), with pluggable remote providers
@@ -37,7 +37,7 @@
 
 ## The UI
 
-Stash-MCP ships with a browser UI so humans can curate the same content their agents are reading. It uses the same filesystem as the MCP server — anything an agent writes shows up immediately, and anything you write is available to the agent on the next read.
+Stash-MCP ships with a browser UI so humans can curate the content their agents read. With Git tracking enabled, the UI shows agent edits when the owning session commits its transaction. With tracking disabled, agent edits appear as soon as they are written.
 
 <table>
   <tr>
@@ -76,18 +76,6 @@ Stash-MCP ships with a browser UI so humans can curate the same content their ag
 
 ## Quick Start
 
-### Claude Desktop Extension (one-click install)
-
-The fastest way to use Stash-MCP with Claude Desktop is the `.mcpb` Desktop Extension:
-
-1. Download `stash-mcp.mcpb` from the [latest release](https://github.com/dylanturn/Stash-MCP/releases/latest)
-2. Double-click the file — Claude Desktop opens the installer
-3. Set your **Content Directory** (the folder where your documents live)
-4. Optionally enable **Git Tracking** or **Semantic Search**
-5. Click **Install** — the Stash icon appears alongside tool calls in Claude
-
-> **Requirements:** [uv](https://docs.astral.sh/uv/getting-started/installation/) must be installed and on your PATH.
-
 ### Docker Compose (recommended for servers)
 
 ```bash
@@ -105,7 +93,7 @@ Endpoints:
 | `http://localhost:8000/api/...` | REST API |
 | `http://localhost:8000/api/health` | Health check |
 
-Your content is persisted in `./content`.
+The Compose examples publish port 8000 on the host’s loopback interface and store your content in `./content`. For remote clients, put an authenticated reverse proxy in front of the service.
 
 ### Local development
 
@@ -213,6 +201,25 @@ await client.call_tool("delete_content", {
 })
 ```
 
+`upload_content` stores text documents (Markdown, HTML, JSON, YAML, CSV, SVG and the other text formats the store indexes) and images (PNG, JPEG, GIF, WebP, BMP, ICO) from base64-encoded bytes, byte-for-byte. Anything else is refused: executables, archives, PDFs and compiled code cannot be uploaded. Content must match the extension, so text must be UTF-8 and an image must carry its format's signature; a binary renamed to `.png` or `.md` is rejected. It creates new files; to replace one, pass the `sha` it returned (the SHA-256 of the stored bytes). Uploads are capped by `STASH_MAX_UPLOAD_BYTES` (default 10 MiB). There is no tool for reading an image's bytes back, so keep that `sha`:
+
+```python
+import base64
+
+result = await client.call_tool("upload_content", {
+    "path": "assets/diagram.png",
+    "data_base64": base64.b64encode(open("diagram.png", "rb").read()).decode()
+})
+# result.data -> {"path": ..., "created": True, "size_bytes": ..., "mime_type": "image/png", "sha": ...}
+
+await client.call_tool("delete_content", {
+    "path": "assets/diagram.png",
+    "sha": result.data["sha"]
+})
+```
+
+`delete_content` accepts either the `read_content` sha (SHA-256 of the decoded text) or the raw-bytes sha from `upload_content`. Binary files such as images only have the raw-bytes sha. `read_content` refuses files that are not UTF-8 text.
+
 With git tracking enabled, three additional read tools are exposed: `log_content`, `diff_content`, and `blame_content`. See [Git Tracking](#git-tracking).
 
 ### REST API
@@ -232,6 +239,10 @@ curl -X DELETE http://localhost:8000/api/content/docs/old.md    # delete
 
 Open `http://localhost:8000/ui` to browse the content tree, view rendered Markdown and OpenAPI specs, edit documents, and search content (semantic search when enabled, filename filtering otherwise). See [The UI](#the-ui) for screenshots.
 
+**Document previews.** Markdown supports headings, tables, code fences, links, images and collapsible details. Stash filters author-supplied HTML before displaying it. For a scripted prototype, open a self-contained HTML document. Its inline scripts can operate its own controls inside a sandboxed frame. HTML fragments embedded in Markdown keep their selected content, local styles and supported assets inside a separate frame. Preview scripts cannot call the Stash API or load remote dependencies.
+
+Fenced and standalone Mermaid diagrams support drag-to-pan, pinch, zoom and reset. Fenced Gantt charts are read-only. In a writable standalone Gantt chart, Shift-drag a task and choose **Save changes** to update its dates. A stale chart asks you to reload before saving over a newer revision.
+
 ## Configuration
 
 Core environment variables:
@@ -243,9 +254,96 @@ Core environment variables:
 
 The rest of this section covers optional modes — read-only, git tracking, sync, transactions, search, and metrics — and the full env var reference.
 
+### Optional OAuth for HTTP clients
+
+Set `STASH_OAUTH_ENABLED=true` to require authentication for the HTTP MCP endpoint, REST API and browser UI. OAuth defaults to off. The standalone stdio transport uses the permissions of the process that launches it.
+
+**Configure the identity provider**
+
+1. Register a confidential web client with the exact HTTPS callback `https://stash.example.org/auth/callback`. Enable OIDC authorization code flow with S256 PKCE, RS256 ID tokens and either `client_secret_basic` or `client_secret_post`. If the provider advertises both token endpoint authentication methods, set `STASH_OAUTH_TOKEN_AUTH_METHOD` to the method registered for the web client. Restrict application access to the users or groups who should have access to this content store.
+2. Register a protected API resource for `https://stash.example.org/mcp`. Configure the provider to issue RS256 JWT access tokens for this resource and publish its signing keys through OIDC discovery. Stash checks the issuer, intended audience, subject, expiration and any required scopes. Providers that issue opaque access tokens need a JWT access-token profile for this API.
+3. Configure MCP clients separately from the confidential web client. Register the native client's redirect URI and enable S256 PKCE, or use the provider's supported client registration mechanism. A provider without dynamic client registration requires a pre-registered client ID in the MCP client. The browser client secret belongs only on the Stash server.
+
+**Configure Stash and the proxy**
+
+Place the following settings in the service environment or a private Compose `.env` file alongside the chosen Compose configuration. Generate the session secret once with `openssl rand -hex 32`. Store it in your secret manager and share it across replicas. Rotating it signs out browser sessions, invalidates pending login attempts and requires stateful MCP clients to initialize a new session.
+
+```dotenv
+STASH_OAUTH_ENABLED=true
+STASH_OAUTH_ISSUER=https://identity.example.org/realms/team
+STASH_OAUTH_PUBLIC_BASE_URL=https://stash.example.org
+STASH_OAUTH_CLIENT_ID=stash-web
+STASH_OAUTH_CLIENT_SECRET=<confidential-web-client-secret>
+STASH_OAUTH_SESSION_SECRET=<generated-session-secret>
+```
+
+The public base URL is the HTTPS origin where Stash serves `/ui`, `/api` and `/mcp`. The issuer must match the provider's discovery document exactly, including any tenant path and trailing slash. Terminate TLS at a reverse proxy, preserve the canonical `Host`, and forward the original HTTPS scheme. Configure Uvicorn's `FORWARDED_ALLOW_IPS` with the trusted proxy peer address if it connects from outside loopback. Forward `Authorization` and `Mcp-Session-Id` on MCP requests. Recreate the container after changing the environment, for example with `docker compose up -d`.
+
+MCP clients discover the canonical resource URL `<public base URL>/mcp` and send it as the OAuth resource indicator. If the provider puts an internal API identifier such as `api://stash` in the token's `aud`, map the canonical resource to that API at the provider and set `STASH_OAUTH_AUDIENCE=api://stash`. The API audience must be distinct from the browser client ID. Acceptable access tokens use an access-token type (`at+jwt` or `token_use=access`), or a JWT with a `scope` or `scp` claim. Configure `STASH_OAUTH_SCOPES` with space-separated scopes, such as `stash.access`, to require all of them on API tokens. Grant the configured scopes to both the web client and the MCP client. The web client sends the canonical resource indicator with the authorization and token requests when scopes are configured. These scopes apply to the whole protected resource. Use `STASH_READ_ONLY=true` to disable writes for all clients.
+
+**Connect and verify**
+
+- Open `https://stash.example.org/ui` and sign in. Stash issues a secure, HTTP-only browser cookie that expires within one hour or when the ID token expires, whichever comes first. The UI's sign-out action clears the local browser session. The identity provider manages its own single sign-on session.
+- Point an OAuth-capable MCP client at `https://stash.example.org/mcp`. The initial unauthenticated request returns HTTP 401 with a `WWW-Authenticate` challenge. The public discovery document is `https://stash.example.org/.well-known/oauth-protected-resource/mcp`. REST clients send an API access token in the `Authorization: Bearer` header.
+- For a browser-based bearer client on another origin, add its exact HTTPS origin to `STASH_ALLOWED_ORIGINS`. Cookie-backed UI and REST requests use the canonical Stash origin.
+- Health probes can use `/api/health` without credentials. The Mermaid renderer shell and its two bundled scripts are also public and contain no stored documents. OpenAPI JSON requires authentication. The optional-auth deployment disables the framework's externally hosted interactive Swagger and ReDoc pages.
+
+### MCP API keys
+
+Set `STASH_MCP_API_KEYS_ENABLED=true` in the service environment or Compose `.env` file to accept API keys on `/mcp` and `/mcp/` over HTTPS. Each key can use the MCP tools and resources the server exposes.
+
+| API keys | OAuth | HTTP access |
+| --- | --- | --- |
+| Off | Off | Default unauthenticated service. |
+| Off | On | Browser sign-in and OAuth bearer tokens. |
+| On | Off | API keys for MCP and a public health probe. The browser UI and content REST routes are closed. |
+| On | On | MCP accepts API keys or OAuth tokens. The UI and REST API keep their OAuth authentication. |
+
+Signed-in users can create, list and revoke their own keys at `/ui/api-keys` when both options are on. The operator CLI can manage keys across all owners in either API-key mode.
+
+Terminate HTTPS at a reverse proxy, forward `Authorization`, `Mcp-Session-Id`, the original `Host` and `X-Forwarded-Proto: https`, and restrict `FORWARDED_ALLOW_IPS` to your trusted proxy peer. Keep the HTTP listener private. Apply Compose changes with `docker compose up -d --build`.
+
+**Issue a client key**
+
+Use the same service account and key store as the server. This example creates a 90-day key and captures its only plaintext copy in a private temporary file. The public ID and expiry appear separately on standard error. Locally installed servers can invoke `stash-mcp-keys` directly, including before starting the HTTP service.
+
+```bash
+key_file=$(mktemp)
+docker compose exec -T stash-mcp /app/.venv/bin/stash-mcp-keys create \
+  --name "CI agent" --days 90 > "$key_file"
+```
+
+Import the file's contents into your client's secret manager. Configure its MCP endpoint with an `Authorization: Bearer` header. This example initializes a session using the saved key and keeps the credential out of shell history and command-line arguments.
+
+```bash
+sed 's/^/Authorization: Bearer /' "$key_file" | \
+  curl --fail-with-body --silent --show-error --header @- \
+    --header 'Accept: application/json, text/event-stream' \
+    --header 'Content-Type: application/json' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+      "protocolVersion":"2025-06-18","capabilities":{},
+      "clientInfo":{"name":"key-check","version":"1"}}}' \
+    https://stash.example.org/mcp
+rm -f "$key_file"
+```
+
+Keys default to 90 days and can be issued for 1–365 days. To rotate, create a replacement, switch the client to it and revoke the old public ID. Revocation blocks new requests immediately. An already open SSE connection checks revocation within five seconds. Keys remain valid independently of the owner's browser session and identity-provider account until expiration or revocation. When offboarding a user, supply the issuer's stable OIDC subject (the `sub` claim) to `list --subject` and revoke each active ID returned. This filter uses the exact `STASH_OAUTH_ISSUER` from the user's login. The unfiltered list includes every owner, including operator-issued keys.
+
+```bash
+docker compose exec -T stash-mcp /app/.venv/bin/stash-mcp-keys list
+docker compose exec -T stash-mcp /app/.venv/bin/stash-mcp-keys list --subject SUBJECT
+docker compose exec -T stash-mcp /app/.venv/bin/stash-mcp-keys revoke KEY_ID
+```
+
+**Persist the private key store**
+
+On POSIX hosts, including Linux containers, Stash keeps key verifiers and metadata in a private SQLite file outside the content tree. Compose mounts the dedicated `stash-mcp-keys` volume at `/data/.stash-mcp-keys`. Keep this volume physically separate from the content volume and retain it when replacing containers. A second bind mount of the key directory inside the served content tree would expose private key-store files. The key store stays writable when the content mount or `STASH_READ_ONLY` makes documents read-only.
+
+For a custom location, set `STASH_MCP_API_KEYS_DIR` to an absolute path outside the content tree on a local POSIX filesystem. Use the same directory for the operator CLI and the HTTP service. The service account must own the directory (mode `0700`) and its database (mode `0600`). A subdirectory of the default Compose volume stays persistent. Supply a private persistent mount when choosing a path elsewhere.
+
 ### Read-only mode
 
-Set `STASH_READ_ONLY=true` to disable all write tools. The server then only exposes read resources and tools — agents can read and search content but cannot create, update, delete, or move files, and transaction tools are not registered.
+Set `STASH_READ_ONLY=true` to serve content for reading and search. The MCP server omits write and transaction tools. The REST API and web UI return HTTP 403 for requests to create, update, delete, or move content.
 
 Use read-only mode when serving reference documentation to agents without allowing modifications, or when exposing content from a shared volume that other processes own.
 
@@ -256,13 +354,15 @@ environment:
 
 ### Git tracking
 
-Set `STASH_GIT_TRACKING=true` to enable git-aware features. The content directory must already be a git repository (contain a `.git` folder).
+Set `STASH_GIT_TRACKING=true` to enable Git-aware features. Point the content directory at the root of a Git working tree. Create an initial commit before starting the first transaction.
+
+Stash reserves Git administrative directories across content tools, previews, and search, including when Git stores them under another name or shares them across linked worktrees. Regular documents in a nested repository remain available. These content boundaries also apply when Git tracking is off. On first access Stash scans the store's directory layout. It reuses that information for subsequent reads and checks for layout changes.
 
 What it enables:
 
 - Three additional MCP tools: `log_content`, `diff_content`, and `blame_content`
 - Search results enriched with `last_changed_at`, `changed_by`, and `commit_message`
-- All writes (when `STASH_READ_ONLY=false`) are automatically committed to the local git repo and gated behind transactions (see [Transactions](#transactions))
+- Writable MCP tools use session-owned [transactions](#transactions). The REST API and browser editor write directly to the served checkout.
 
 ```yaml
 environment:
@@ -275,7 +375,11 @@ Set `STASH_GIT_SYNC_ENABLED=true` to have the server periodically pull from a re
 
 The server pulls from `STASH_GIT_SYNC_REMOTE`/`STASH_GIT_SYNC_BRANCH` every `STASH_GIT_SYNC_INTERVAL` seconds.
 
-**Authentication.** Provide `STASH_GIT_SYNC_TOKEN` for HTTPS token authentication. The token is injected via a local git credential helper at `.git/stash-credential-helper.sh` — no manual credential configuration is required.
+While a pull updates the checkout, live reads can return a retryable error. HTTP clients receive 503 with `Retry-After`. If a pull stops with a possibly incomplete checkout, Stash keeps reads and content writes paused. To recover, stop the Stash processes that share the checkout and wait for Git to exit. Inspect the working tree, index, and any affected submodules. Finish or abort the Git operation and verify that the checkout contains the intended files, including local edits. Then remove the `stash-publication.json` journal at the path given in the server log and restart Stash.
+
+**Authentication.** Set `STASH_GIT_SYNC_TOKEN` in the server environment for HTTPS authentication. Stash supplies the token to Git when it contacts the configured repository. Keep the token available on restart.
+
+When upgrading a token-backed checkout, rotate the old token if untrusted clients could read from the service. On ordinary writable checkouts, Stash removes its old `.git/stash-credential-helper.sh` on startup. For a read-only mount or a linked Git worktree, remove the old Stash helper and its local Git configuration entry from the owning checkout if they remain.
 
 **Auto-clone on startup.** Set `STASH_GIT_SYNC_URL` to the HTTPS URL of the repository. When the content directory is empty, the server clones from that URL using `STASH_GIT_SYNC_BRANCH` and `STASH_GIT_SYNC_TOKEN`, then configures the remote as `STASH_GIT_SYNC_REMOTE`. `STASH_GIT_TRACKING` is auto-enabled after a successful clone, so you don't need to set it explicitly.
 
@@ -300,16 +404,18 @@ environment:
 
 ### Transactions
 
-When `STASH_GIT_TRACKING=true` and `STASH_READ_ONLY=false`, all writes are gated behind transactions. A batch of related changes is committed to git as a single atomic unit.
+With `STASH_GIT_TRACKING=true` and `STASH_READ_ONLY=false`, set the content directory to the root of a Git checkout with an initial commit. A transaction starts a private checkout of the current commit in the server's temporary directory. Existing uncommitted edits in the served checkout stay there.
 
 Workflow:
 
-1. Call `start_content_transaction` — acquires an exclusive write lock and returns a transaction ID
-2. Perform any number of write calls (`create_content`, `overwrite_content`, `edit_content`, `edit_content_batch`, `delete_content`, `move_content`, `move_content_directory`, `move_content_batch`) — all changes are staged
-3. Call `commit_content_transaction` with a commit message — commits all staged changes to git and releases the lock
-4. If something goes wrong, call `abort_content_transaction` — rolls back all staged changes and releases the lock
+1. Call `start_content_transaction` and keep the returned transaction ID.
+2. Use the usual content tools. Reads, uploads, edits, and moves in the owning MCP session use its draft. Other sessions, the browser, and semantic search continue to use the served content.
+3. Call `commit_content_transaction` with a message to publish the changed paths together. Stash checks the branch, the starting commit, and live edits to those paths. A conflict keeps the draft open so the owner can inspect or abort it. Unrelated staged, unstaged, and untracked files stay intact.
+4. To abandon the draft, call `abort_content_transaction`. An abort or inactivity timeout removes the private checkout, including new uploads.
 
-**Concurrency.** Only one transaction can be active at a time. A second agent attempting `start_content_transaction` waits up to `STASH_TRANSACTION_LOCK_WAIT` seconds for the lock. If the active transaction is not committed or aborted within `STASH_TRANSACTION_TIMEOUT` seconds, it is automatically aborted.
+When several Stash processes serve the same checkout, enable `STASH_GIT_TRACKING=true` on every process that needs consistent live reads, including read-only replicas. Each process needs read access to the publication state in the checkout's Git directory. Retry a read that overlaps a transaction publication or Git pull after the update finishes. HTTP content writes acquire the shared writer lock after the request body has been received and validated.
+
+**Concurrency and retries.** Each server process admits one draft at a time. Git publication, background pulls, and Stash's direct HTTP writes coordinate through a lock in the checkout's Git directory. An idle draft expires after `STASH_TRANSACTION_TIMEOUT` seconds. If a push fails after local publication, Stash returns the published commit SHA. Retrying commit from the same session with the transaction ID retries that push. After a forced process termination an administrator can remove the abandoned `stash-mcp-draft-*` directory from temporary storage once the owning process has exited.
 
 ### Mode matrix
 
@@ -532,8 +638,21 @@ What is collected:
 | `STASH_CONTENT_ROOT` | `/data/content` | Content directory path |
 | `STASH_HOST` | `0.0.0.0` | Server host |
 | `STASH_PORT` | `8000` | Server port |
+| `STASH_MCP_API_KEYS_ENABLED` | `false` | Enable bearer API keys for HTTP MCP. Use `true` or `false`. |
+| `STASH_MCP_API_KEYS_DIR` | `.stash-mcp-keys` beside the content root | Absolute path to the private, persistent API key store. |
+| `STASH_OAUTH_ENABLED` | `false` | Enable HTTP OAuth/OIDC. Use `true` or `false`. |
+| `STASH_OAUTH_ISSUER` | — | Exact HTTPS OpenID Provider issuer, required when enabled. |
+| `STASH_OAUTH_PUBLIC_BASE_URL` | — | Public HTTPS Stash origin, required when enabled. |
+| `STASH_OAUTH_CLIENT_ID` | — | Confidential browser client ID, required when enabled. |
+| `STASH_OAUTH_CLIENT_SECRET` | — | Confidential browser client secret, required when enabled. |
+| `STASH_OAUTH_TOKEN_AUTH_METHOD` | Provider discovery | Optional token endpoint authentication method for the browser client, either `client_secret_basic` or `client_secret_post`. |
+| `STASH_OAUTH_SESSION_SECRET` | — | Random secret of at least 32 bytes, shared by all replicas and required when enabled. |
+| `STASH_OAUTH_AUDIENCE` | `<public base URL>/mcp` | Expected API access-token audience. |
+| `STASH_OAUTH_SCOPES` | empty | Space-separated OAuth scopes requested at browser login and required on API access tokens. |
+| `STASH_ALLOWED_ORIGINS` | empty | Extra browser clients allowed to access Stash, as comma-separated exact origins such as `https://editor.example.org`. Same-origin UI and native MCP clients work by default. |
 | `STASH_LOG_LEVEL` | `info` | Logging level |
 | `STASH_READ_ONLY` | `false` | Disable all write tools |
+| `STASH_MAX_UPLOAD_BYTES` | `10485760` | Largest file (decoded bytes) `upload_content` accepts |
 | `STASH_GIT_TRACKING` | `false` | Enable git read tools and blame-enriched search results |
 | `STASH_GIT_SYNC_ENABLED` | `false` | Enable periodic pull from remote (requires `STASH_GIT_TRACKING=true`) |
 | `STASH_GIT_SYNC_URL` | — | HTTPS URL of the remote repository; when set, auto-clones into an empty content directory and auto-enables `STASH_GIT_TRACKING` |

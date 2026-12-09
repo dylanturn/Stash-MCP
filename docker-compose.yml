@@ -3,18 +3,34 @@ services:
     build: .
     container_name: stash-mcp
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./content:/data/content
+      - stash-mcp-keys:/data/.stash-mcp-keys
       - stash-models:/data/models
       - stash-index:/data/.stash-index
     environment:
       - STASH_CONTENT_ROOT=/data/content
       - STASH_HOST=0.0.0.0
       - STASH_PORT=8000
+      - FORWARDED_ALLOW_IPS
+      - STASH_ALLOWED_ORIGINS
+      - STASH_MCP_API_KEYS_ENABLED
+      - STASH_MCP_API_KEYS_DIR
+      - STASH_READ_ONLY
+      - STASH_OAUTH_ENABLED
+      - STASH_OAUTH_ISSUER
+      - STASH_OAUTH_PUBLIC_BASE_URL
+      - STASH_OAUTH_CLIENT_ID
+      - STASH_OAUTH_CLIENT_SECRET
+      - STASH_OAUTH_TOKEN_AUTH_METHOD
+      - STASH_OAUTH_SESSION_SECRET
+      - STASH_OAUTH_AUDIENCE
+      - STASH_OAUTH_SCOPES
       - STASH_SEARCH_ENABLED=false
     restart: unless-stopped
 
 volumes:
+  stash-mcp-keys:
   stash-models:
   stash-index:

@@ -1,89 +1,30 @@
 # Search Strategy
 
-Detailed guidance for using Stash-MCP's semantic search effectively. The search system uses vector embeddings, not keyword matching — this fundamentally changes how to write queries and interpret results.
+| What you need | Tool | Example |
+|---|---|---|
+| Where the store explains a concept | `search_content` (when enabled) | `search_content(query="How are failed webhook deliveries retried?", file_types=".md")` |
+| Lines containing a symbol, setting, label, or error message | `find_content` | `find_content(pattern="STASH_PORT", case_sensitive=true, context_lines=2)` |
+| Which documents link to a known path | `inspect_content_links` | `inspect_content_links(path="specs/api.json")` |
+| Which files exist or where a heading appears | `list_content`, `inspect_content_structure` | `list_content(path="docs", recursive=true)` |
 
-## How Search Works
+## Search by meaning
 
-Content files are split into chunks (default: 1000 characters with 100-character overlap) and embedded as vectors using a sentence-transformer model. Queries are embedded with the same model and compared by cosine similarity.
+Ask a focused question using terms a reader might use. The server ranks chunks of published text. Depending on configuration, keyword matching, heading context, diversification and reranking can also affect their order. `max_results` defaults to 5. Use a comma-separated `file_types` filter such as `".md,.py"` when the question concerns particular formats.
 
-When contextual retrieval is enabled, each chunk is enriched at indexing time with document-level context — a brief summary of where the chunk fits within the larger document. This improves retrieval for queries that depend on broader meaning rather than local keywords.
+Each hit gives a path, a snippet and the query-to-chunk similarity when available. Use the server's **below noise floor** label to judge the similarity against unrelated queries on this index. **No close match** means none of the available similarities cleared that floor. If the similarity is unknown or the server has no calibrated floor, check the source directly. The same numeric similarity can indicate different levels of relevance on different models.
 
-## Score Interpretation
+If a question has several parts, search for each separately. For example, ask about retry timing, then about delivery failure alerts. If the results are weak, try terminology from a promising document or use a known phrase with `find_content`. Confirm the answer in context with `read_content`. For a long Markdown document, `inspect_content_structure` gives heading line numbers. The `max_lines` argument to `read_content` returns a prefix, so omit it to read through a later section.
 
-Similarity scores range from 0 to 1. Calibration depends on the embedding model and content characteristics, but as general guidance:
+## Find literal matches
 
-| Score Range | Interpretation | Action |
-|-------------|---------------|--------|
-| 0.65+ | Strong match — high confidence this content is relevant | Read and use |
-| 0.50–0.65 | Probably relevant but possibly tangential | Read to verify relevance |
-| 0.40–0.50 | Weak signal — may contain something useful buried in context | Only read if nothing better is available |
-| Below 0.40 | Likely noise | Skip — consider rephrasing the query |
+`find_content` works even when semantic search is disabled. It scans discoverable UTF-8 files with recognized text extensions, one line at a time. A literal substring matches case-insensitively by default. Set `case_sensitive=true` when case matters, or `is_regex=true` for a Python regular expression.
 
-These thresholds are approximate. A store with highly specialized technical content may produce higher average scores than one with diverse general content.
-
-## Query Techniques
-
-### Write Natural Language, Not Keywords
-
-The embedding model understands meaning, not keyword frequency. Natural language queries consistently outperform keyword fragments.
-
-| Instead of... | Try... |
-|--------------|--------|
-| `trigger webhook` | `how does the trigger system handle webhook events` |
-| `error handling` | `what happens when a workflow execution fails` |
-| `API auth` | `how is authentication implemented for the REST API` |
-| `database schema` | `what tables and relationships make up the data model` |
-
-### Broaden Before Giving Up
-
-If a specific query returns weak results (all below 0.50), broaden rather than assuming the content doesn't exist:
-
-1. Rephrase using different terminology — the content may use different words for the same concept
-2. Ask a more general question — `how does error handling work` instead of `where is the retry logic for failed API calls`
-3. Try adjacent concepts — if searching for deployment config returns nothing, try `how to run the service` or `environment setup`
-
-### Use Multiple Short Queries
-
-One complex query often performs worse than two or three focused ones:
-
-- Instead of: `how does the notification system send emails and handle delivery failures and track open rates`
-- Try three queries:
-  - `how does the notification system send emails`
-  - `how are email delivery failures handled`
-  - `how are email open rates tracked`
-
-Each query targets a specific facet, improving the chance of finding relevant chunks.
-
-### Filter With file_types
-
-The `file_types` parameter accepts comma-separated extensions:
-
-- `.md` — documentation only
-- `.py` — Python source code
-- `.md,.py` — docs and code, excluding configs and other files
-
-Use this when you know what kind of content you're looking for. Searching only `.md` files when you need documentation avoids noise from code comments or config files that happen to mention similar terms.
-
-### Combine Search With Structure Inspection
-
-Search finds *what's relevant*. Structure inspection shows *where it fits*.
-
-```
-search_content("how authentication works")
-  → returns chunks from auth.md and api-design.md
-
-inspect_content_structure("auth.md")
-  → shows the full document outline
-
-read_content("auth.md", max_lines=N)
-  → read the specific section identified by structure inspection
+```text
+find_content(pattern="retry_count", path_prefix="src/", file_types=".py", context_lines=2)
 ```
 
-This three-step approach is more efficient than reading entire files returned by search.
+Each hit includes the file path, one-based line number, matching line and requested context (up to 10 lines on either side). The default cap is 50 matching lines. When `truncated` is true, narrow by directory or file type, or increase `max_results` within the server's configured ceiling. `files_scanned` counts files actually read before the scan stopped. A missing match only describes the files and lines covered by that call.
 
-## Limitations to Know
+## Private drafts and published content
 
-- **Not keyword search** — searching for an exact function name or variable won't work well. Use `read_content` with `max_lines` or grep-style inspection for exact string matching.
-- **Chunk boundaries** — information split across two chunks may not surface for a single query. If you suspect this, try querying from different angles.
-- **Index freshness** — the index updates incrementally as files change, but there may be a brief delay after writes before new content is searchable.
-- **Model-dependent** — score calibration varies by embedding model. If the server changes models, previously reliable thresholds may shift.
+In a Git transaction, use `find_content`, `list_content`, `inspect_content_links` and `read_content` in the owning MCP session to check draft edits. Other sessions see the published checkout. `search_content` uses the published index even for the draft owner, and indexing can lag publication. For an immediate check after publishing, use `find_content` or read the known path directly.

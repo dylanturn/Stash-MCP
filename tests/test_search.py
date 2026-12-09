@@ -1,6 +1,8 @@
 """Tests for semantic search module."""
 
+import asyncio
 import json
+import subprocess
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -348,6 +350,27 @@ class TestSearchEngine:
             embed_fn=mock_embed,
         )
 
+    async def test_unindexed_binary_files_skip_the_chunk_scan(self, engine, engine_dirs):
+        """A binary file that was never indexed must not trigger a scan of every chunk."""
+        content_dir, _ = engine_dirs
+        (content_dir / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
+        await engine.build_index(["docs/auth.md", "notes.md"])
+        scanned = []
+        real = engine.store.remove_by_files
+
+        def spy(paths):
+            scanned.append(set(paths))
+            return real(paths)
+
+        engine.store.remove_by_files = spy
+        await engine.build_index(["docs/auth.md", "notes.md", "logo.png"])
+        assert not any("logo.png" in paths for paths in scanned)
+        # A file that was indexed and is now binary is still evicted.
+        (content_dir / "notes.md").write_bytes(b"\x00\x01binary")
+        await engine.build_index(["docs/auth.md", "notes.md", "logo.png"])
+        assert any("notes.md" in paths for paths in scanned)
+        assert {m["file_path"] for m in engine.store._metadata} == {"docs/auth.md"}
+
     async def test_build_index(self, engine):
         """Test building the index."""
         total = await engine.build_index([
@@ -434,6 +457,8 @@ class TestSearchEngine:
             content_dir=content_dir, index_dir=index_dir, embed_fn=mock_embed,
         )
         assert engine2.indexed_chunks > 0
+        assert not engine2.ready
+        await engine2.build_index(["test.md"])
         assert engine2.ready
 
     async def test_embed_query_uses_mock(self, engine):
@@ -650,6 +675,32 @@ class TestAPIWithoutSearch:
 
 
 class TestMCPSearchTool:
+
+    async def test_search_uses_current_visibility_after_calibration(self, tmp_path, monkeypatch):
+        from fastmcp import Client
+
+        from stash_mcp.filesystem import FileSystem
+        from stash_mcp.mcp_server import create_mcp_server
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file("catalog/note.md", "Catalog documentation")
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        await engine.build_index(fs.list_all_files())
+
+        async def calibrate(_kind):
+            # The checkout's layout changed while waiting for a search provider.
+            subprocess.run(
+                ["git", "init", "-q", "--separate-git-dir", fs.content_dir / "catalog",
+                 fs.content_dir], check=True,
+            )
+            return None
+
+        monkeypatch.setattr(engine, "noise_floor", calibrate)
+        async with Client(create_mcp_server(fs, search_engine=engine)) as client:
+            result = await client.call_tool("search_content", {"query": "documentation"})
+            assert result.content[0].text == "No results found."
 
     async def test_search_tool_registered_when_engine_present(self):
         """Test that search_content tool is registered when engine is given."""
@@ -1422,6 +1473,7 @@ class TestIndexFingerprint:
 
         engine2 = self._build(tmp_path, **{**base, **unchanged})
         assert engine2.store.count == before
+        assert await engine2.build_index(["a.md"]) == before
         assert engine2.ready
 
     async def test_status_still_reports_the_model_string(self, tmp_path):
@@ -1453,6 +1505,7 @@ class TestIndexFingerprint:
 
         engine2 = self._build(tmp_path, embedder_model="model-a")
         assert engine2.store.count == before
+        assert await engine2.build_index(["a.md"]) == before
         assert engine2.ready
 
 
@@ -1919,6 +1972,7 @@ class TestOnnxBackendWiring:
             embedder_model="model-a", embed_fn=mock_embed,
         )
         assert engine_again.store.count > 0
+        await engine_again.build_index(["test.md"])
         assert engine_again.ready
 
     async def test_query_uses_the_adapter_query_path(self, fake_fastembed, tmp_path):
@@ -2024,17 +2078,259 @@ class TestNormalizePath:
         """Test that leading and trailing slashes are both stripped."""
         assert _normalize_path("/docs/api.md/") == "docs/api.md"
 
-    def test_normalizes_backslashes(self):
-        """Test that backslashes are converted to forward slashes (Windows paths)."""
-        assert _normalize_path("docs\\api.md") == "docs/api.md"
-
-    def test_normalizes_backslashes_and_leading_slash(self):
-        """Test backslash normalization combined with leading slash removal."""
-        assert _normalize_path("\\docs\\api.md") == "docs/api.md"
+    def test_backslashes_follow_host_filesystem_semantics(self):
+        path = r"docs\api.md"
+        assert _normalize_path(path) == Path(path).as_posix()
 
     def test_empty_string(self):
         """Test that empty string stays empty."""
         assert _normalize_path("") == ""
+
+
+class TestSearchVisibility:
+    @pytest.mark.parametrize("can_retry", [False, True])
+    async def test_index_retries_only_changing_layouts(self, tmp_path, monkeypatch, can_retry):
+        from stash_mcp.filesystem import FileSystem, InvalidPathError
+        from stash_mcp.git_metadata import GitLayoutChangedError, GitLayoutError
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file("guide.md", "Public notes")
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        current = fs._metadata._current
+
+        def first_read():
+            monkeypatch.setattr(fs._metadata, "_current", current)
+            if can_retry:
+                raise GitLayoutChangedError("Layout changed")
+            raise GitLayoutError("Invalid metadata pointer")
+
+        monkeypatch.setattr(fs._metadata, "_current", first_read)
+        async with asyncio.timeout(3):
+            if can_retry:
+                assert await engine.build_index() == 1
+            else:
+                with pytest.raises(InvalidPathError, match="Invalid metadata pointer"):
+                    await engine.build_index()
+
+    @pytest.mark.parametrize("operation", ["startup", "reindex", "incremental", "move"])
+    async def test_embeddings_only_receive_verified_checkout_bytes(
+        self, tmp_path, monkeypatch, operation,
+    ):
+        from stash_mcp.filesystem import FileSystem
+        from stash_mcp.publication_guard import LiveReadGuard, advance_generation
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file("note.md", "Earlier notes")
+        admin = tmp_path / "admin"
+        admin.mkdir()
+        inputs = []
+
+        async def embed(texts):
+            inputs.extend(texts)
+            return await mock_embed(texts)
+
+        engine = SearchEngine(fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=embed)
+        engine.index_read_guard = LiveReadGuard(admin)
+        read = fs.try_read_text
+
+        def finish_update(path, **kwargs):
+            text = read(path, **kwargs)
+            if text == "Earlier notes":
+                advance_generation(admin)
+                fs.write_file(path, "Published notes")
+            return text
+
+        monkeypatch.setattr(fs, "try_read_text", finish_update)
+        if operation == "startup":
+            await engine.build_index()
+        elif operation == "reindex":
+            await engine.reindex()
+        elif operation == "incremental":
+            await engine.index_file("note.md", content="Previously supplied notes")
+        else:
+            await engine.move_file_index("old.md", "note.md")
+        assert inputs and all("Published notes" in text for text in inputs)
+        assert set(engine.meta.file_hashes) == {"note.md"}
+
+    async def test_discovery_retries_after_a_checkout_change(self, tmp_path, monkeypatch):
+        from stash_mcp.filesystem import FileSystem
+        from stash_mcp.publication_guard import LiveReadGuard, advance_generation
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file("old.md", "Old notes")
+        admin = tmp_path / "admin"
+        admin.mkdir()
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        engine.index_read_guard = LiveReadGuard(admin)
+        discover = fs.list_all_files
+
+        def finish_update():
+            paths = discover()
+            if paths == ["old.md"]:
+                advance_generation(admin)
+                fs.move_file("old.md", "published.md")
+            return paths
+
+        monkeypatch.setattr(fs, "list_all_files", finish_update)
+        await engine.build_index()
+        assert engine.ready and set(engine.meta.file_hashes) == {"published.md"}
+
+    async def test_relocated_git_directory_is_evicted_from_live_and_saved_search(
+        self, tmp_path, monkeypatch,
+    ):
+        from unittest.mock import AsyncMock
+
+        from stash_mcp.filesystem import FileSystem
+
+        content = tmp_path / "content"
+        index = tmp_path / "index"
+        fs = FileSystem(content)
+        fs.write_file("guide.md", "Search notes for the public guide")
+        fs.write_file("catalog/note.md", "Search notes for the old catalog")
+        engine = SearchEngine(content, index, filesystem=fs, embed_fn=mock_embed)
+        await engine.build_index(fs.list_all_files())
+        assert {hit.file_path for hit in await engine.search("notes")} == {
+            "guide.md", "catalog/note.md",
+        }
+
+        # A second worker already has the old persisted rows in memory.
+        restarted = SearchEngine(content, index, filesystem=fs, embed_fn=mock_embed)
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def wait_for_change(_query, documents):
+            entered.set()
+            await resume.wait()
+            return [1.0] * len(documents)
+
+        monkeypatch.setattr(engine, "rerank_enabled", True)
+        monkeypatch.setattr(engine, "rerank_margin", 0)
+        monkeypatch.setattr(engine, "_reranker", AsyncMock(rerank=wait_for_change))
+        async with asyncio.timeout(5):
+            pending = asyncio.create_task(engine.search("notes"))
+            try:
+                await entered.wait()
+                subprocess.run(
+                    ["git", "init", "-q", "--separate-git-dir", content / "catalog", content],
+                    check=True,
+                )
+            finally:
+                resume.set()
+            assert [hit.file_path for hit in await pending] == ["guide.md"]
+
+        assert [hit.file_path for hit in await engine.search("notes")] == ["guide.md"]
+        # Even an older enumeration supplied to the rebuild cannot revive a row.
+        await restarted.build_index(["guide.md", "catalog/note.md"])
+        assert [hit.file_path for hit in await restarted.search("notes")] == ["guide.md"]
+        assert set(restarted.meta.file_hashes) == {"guide.md"}
+
+    async def test_restart_reconciles_cached_rows_before_serving_them(self, tmp_path):
+        from stash_mcp.filesystem import FileSystem
+
+        content = tmp_path / "content"
+        index = tmp_path / "index"
+        fs = FileSystem(content)
+        for name in ("kept.md", "deleted.md", "excluded.txt", "changed.md"):
+            fs.write_file(name, "Search content in " + name)
+        first = SearchEngine(content, index, filesystem=fs, embed_fn=mock_embed)
+        await first.build_index(fs.list_all_files())
+        fs.delete_file("deleted.md")
+        fs.write_bytes("changed.md", b"binary\x00data")
+
+        filtered = FileSystem(content, include_patterns=["*.md"])
+        async def unexpected_embed(texts):
+            pytest.fail(f"Unchanged files should reuse the index: {texts!r}")
+
+        restarted = SearchEngine(content, index, filesystem=filtered, embed_fn=unexpected_embed)
+        assert await restarted.search("content") == []
+        assert await restarted.noise_floor() is None
+        await restarted.build_index(filtered.list_all_files())
+        assert set(restarted.meta.file_hashes) == {"kept.md"}
+        assert {m["file_path"] for m in restarted.store._metadata} == {"kept.md"}
+        assert restarted.ready
+
+    async def test_live_moves_and_updates_use_discovery_rules(self, tmp_path):
+        from stash_mcp.filesystem import FileSystem
+
+        fs = FileSystem(tmp_path / "content", include_patterns=["*.md"])
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        fs.write_file("note.md", "Authentication notes")
+        await engine.build_index(fs.list_all_files())
+        fs.move_file("note.md", "note.txt")
+        await engine.move_file_index("note.md", "note.txt")
+        assert await engine.index_file("note.txt", content="supplied text") == 0
+        fs.write_file(".hidden.md", "Hidden notes")
+        assert await engine.index_file(".hidden.md") == 0
+        assert engine.indexed_files == engine.indexed_chunks == 0
+        fs.move_file("note.txt", "public.md")
+        await engine.move_file_index("note.txt", "public.md")
+        assert [r.file_path for r in await engine.search("notes")] == ["public.md"]
+
+    async def test_cached_query_drops_removed_files_and_hidden_aliases(self, tmp_path):
+        from stash_mcp.filesystem import FileSystem
+
+        fs = FileSystem(tmp_path / "content")
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        for name in ("keep.md", "removed.md", "changed.md", "reclassified.md"):
+            fs.write_file(name, "Authentication documentation")
+        await engine.build_index(fs.list_all_files())
+        assert len(await engine.search("authentication")) == 4
+        fs.delete_file("removed.md")
+        fs.write_bytes("reclassified.md", b"changed to binary\xff")
+        fs.move_file("changed.md", ".hidden.md")
+        (fs.content_dir / "changed.md").symlink_to(".hidden.md")
+        results = await engine.search("authentication")
+        assert [r.file_path for r in results] == ["keep.md"]
+        assert set(engine.meta.file_hashes) == {"keep.md"}
+
+    @pytest.mark.skipif(Path(r"a\b").as_posix() == "a/b", reason="Literal POSIX filenames")
+    async def test_literal_backslash_does_not_select_a_different_file(self, tmp_path):
+        from stash_mcp.filesystem import FileSystem
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file(r"docs\note.md", "Literal filename")
+        fs.write_file("docs/note.md", "Nested filename")
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        await engine.build_index(fs.list_all_files())
+        assert {m["file_path"]: m["content"] for m in engine.store._metadata} == {
+            r"docs\note.md": "Literal filename", "docs/note.md": "Nested filename",
+        }
+        await engine.remove_file(r"docs\note.md")
+        assert set(engine.meta.file_hashes) == {"docs/note.md"}
+
+    async def test_mutations_queued_during_build_win_over_the_initial_snapshot(self, tmp_path):
+        from stash_mcp.filesystem import FileSystem
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file("note.md", "Initial content")
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def embed(texts):
+            entered.set()
+            await resume.wait()
+            return await mock_embed(texts)
+
+        engine = SearchEngine(fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=embed)
+        build = asyncio.create_task(engine.build_index(fs.list_all_files()))
+        await entered.wait()
+        fs.delete_file("note.md")
+        fs.write_file("created.md", "New content")
+        deletion = asyncio.create_task(engine.remove_file("note.md"))
+        creation = asyncio.create_task(engine.index_file("created.md"))
+        resume.set()
+        await asyncio.gather(build, deletion, creation)
+        assert set(engine.meta.file_hashes) == {"created.md"}
+        assert engine.indexed_chunks == 1
 
 
 # --- Search index integrity tests (delete/move) ---

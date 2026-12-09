@@ -7,15 +7,21 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
+from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from .api import create_api
+from .api import add_bearer_cors, create_api
+from .api_keys import APIKeySettings, APIKeyStore
 from .config import Config
-from .events import CONTENT_CREATED, CONTENT_DELETED, CONTENT_UPDATED, add_listener, emit
+from .events import CONTENT_CREATED, CONTENT_DELETED, CONTENT_UPDATED, ContentEvents
 from .filesystem import FileSystem
+from .http_writes import guard_content_writes
+from .links import LinkIndex
 from .mcp_server import create_mcp_server
 from .metrics import get_metrics, init_metrics
+from .oauth_settings import OAuthSettings
 from .ui import create_ui_router
 
 # Configure logging
@@ -79,8 +85,7 @@ def _maybe_clone_repo() -> None:
     from .git_backend import GitBackend
 
     logger.info(
-        "Cloning %s (branch=%s) into %s",
-        clone_url,
+        "Cloning branch %s into %s",
         clone_branch,
         content_dir,
     )
@@ -172,14 +177,18 @@ def _create_git_backend():
         )
         raise SystemExit(1)
 
-    if not Config.GIT_TRACKING:
-        return None
-
     from .git_backend import GitBackend
+
+    if not Config.GIT_TRACKING:
+        GitBackend.remove_legacy_credentials(Config.CONTENT_DIR)
+        return None
 
     backend = GitBackend(
         Config.CONTENT_DIR,
-        sync_token=Config.GIT_SYNC_TOKEN,
+        sync_token=Config.GIT_SYNC_TOKEN or (
+            Config.GIT_CLONE_TOKEN if Config.GIT_CLONE_URL else None
+        ),
+        credential_url=Config.GIT_SYNC_URL if Config.GIT_SYNC_TOKEN else Config.GIT_CLONE_URL,
         author_default=Config.GIT_AUTHOR_DEFAULT,
     )
 
@@ -218,38 +227,79 @@ def _task_done_callback(task: asyncio.Task) -> None:
         logger.error(f"Background task {task.get_name()} failed: {exc}", exc_info=exc)
 
 
-async def _git_sync_loop(
-    git_backend, search_engine, sync_event: asyncio.Event | None = None
-) -> None:
-    """Periodic git pull task.  Runs until cancelled."""
+async def _git_sync_loop(git_backend, emit_event, transaction_manager) -> None:
+    """Periodically pull and notify readers about published changes."""
     remote = Config.GIT_SYNC_REMOTE
     branch = Config.GIT_SYNC_BRANCH
-    interval = Config.GIT_SYNC_INTERVAL
     recursive = Config.GIT_SYNC_RECURSIVE
-
     while True:
         try:
-            if sync_event is None or sync_event.is_set():
+            if transaction_manager is None:
                 result = await asyncio.to_thread(git_backend.pull, remote, branch, recursive)
-                if result.success:
-                    logger.info("Git sync: %s", result.message or "up to date")
-                    for path in result.added_files:
-                        emit(CONTENT_CREATED, path)
-                    for path in result.modified_files:
-                        emit(CONTENT_UPDATED, path)
-                    for path in result.deleted_files:
-                        emit(CONTENT_DELETED, path)
-                else:
-                    logger.warning("Git sync pull failed: %s", result.message)
             else:
+                result = await transaction_manager.pull_if_idle(remote, branch, recursive)
+            if result is None:
                 logger.debug("Git sync skipped: transaction in progress")
+            elif result.success:
+                logger.info("Git sync: %s", result.message or "up to date")
+                for path in result.added_files:
+                    emit_event(CONTENT_CREATED, path)
+                for path in result.modified_files:
+                    emit_event(CONTENT_UPDATED, path)
+                for path in result.deleted_files:
+                    emit_event(CONTENT_DELETED, path)
+            else:
+                logger.warning("Git sync pull failed: %s", result.message)
         except Exception as exc:
             logger.warning("Git sync error: %s", exc)
-        await asyncio.sleep(interval)
+        await asyncio.sleep(Config.GIT_SYNC_INTERVAL)
+
+
+@asynccontextmanager
+async def git_session(git_backend, emit_event, transaction_manager):
+    """Own the sync task and private workspaces for one running service."""
+    sync_task = None
+    if git_backend is not None and Config.GIT_SYNC_ENABLED:
+        sync_task = asyncio.create_task(
+            _git_sync_loop(git_backend, emit_event, transaction_manager), name="git-sync"
+        )
+    try:
+        yield
+    finally:
+        if sync_task is not None:
+            sync_task.cancel()
+            try:
+                await sync_task
+            except asyncio.CancelledError:
+                pass
+        if transaction_manager is not None:
+            await transaction_manager.close()
 
 
 def create_app():
     """Create and configure the FastAPI application."""
+    oauth = OAuthSettings.from_env()
+    keys = APIKeySettings.from_env(Config.CONTENT_DIR)
+    key_store = APIKeyStore(keys) if keys is not None else None
+    app = _build_app(oauth, api_keys_enabled=key_store is not None)
+    if oauth is not None:
+        from .oauth_http import install_oauth
+
+        install_oauth(
+            app, oauth, read_only=Config.READ_ONLY, allowed_origins=Config.ALLOWED_ORIGINS,
+            key_store=key_store,
+        )
+    elif key_store is not None:
+        from .api_keys_http import MCPKeyAuth, MCPKeyOnlyMiddleware
+
+        app.add_middleware(
+            MCPKeyOnlyMiddleware, keys=MCPKeyAuth(key_store, read_only=Config.READ_ONLY)
+        )
+        add_bearer_cors(app, Config.ALLOWED_ORIGINS)
+    return app
+
+
+def _build_app(oauth: OAuthSettings | None, *, api_keys_enabled: bool = False):
     _maybe_clone_repo()
     Config.ensure_content_dir()
     filesystem = FileSystem(Config.CONTENT_DIR, include_patterns=Config.CONTENT_PATHS)
@@ -273,6 +323,7 @@ def create_app():
     git_backend = _create_git_backend()
     if git_backend is not None and search_engine is not None:
         search_engine._git_backend = git_backend
+        search_engine.index_read_guard = git_backend.live_read_guard()
 
     # When git tracking and writes are both active, wrap the filesystem in a
     # TransactionManager so that all mutating MCP tool calls are gated behind
@@ -285,10 +336,33 @@ def create_app():
         transaction_manager = TransactionManager(filesystem, git_backend)
         fs_for_mcp = transaction_manager
 
+    events = ContentEvents()
+
+    def on_content_changed(event_type: str, path: str, **kwargs: str) -> None:
+        logger.info(f"Content event: {event_type} {path} {kwargs}")
+
+        # Record content lifecycle metric
+        metric_event = _CONTENT_EVENT_METRIC_MAP.get(event_type)
+        if metric_event:
+            try:
+                full_path = filesystem._resolve_path(path)
+                size = full_path.stat().st_size if full_path.is_file() else 0
+            except Exception:
+                size = 0
+            get_metrics().record_content_event(metric_event, path, size_bytes=size)
+
+        events.emit(event_type, path, **kwargs)
+
     # Create MCP http app first so we can wire its lifespan into FastAPI.
     # In read-only mode, use stateless HTTP so each request is self-contained
     # and any pod can serve any client (safe for horizontal scaling).
-    mcp = create_mcp_server(fs_for_mcp, search_engine=search_engine, git_backend=git_backend)
+    # One link graph for both the UI and the MCP tools, so the store is only
+    # scanned once however it is queried.
+    link_index = LinkIndex(filesystem)
+    mcp = create_mcp_server(
+        fs_for_mcp, search_engine=search_engine, git_backend=git_backend,
+        link_index=link_index, emit_event=on_content_changed,
+    )
     mcp_http_app = mcp.http_app(path="/", stateless_http=Config.READ_ONLY)
 
     # Build a combined lifespan that wraps the MCP lifespan and also
@@ -298,56 +372,54 @@ def create_app():
 
     @asynccontextmanager
     async def _combined_lifespan(fastapi_app):
-        # Set up a sync-pause event and register callbacks on the TransactionManager
-        # so that git sync is suspended for the duration of any active transaction.
-        sync_event = asyncio.Event()
-        sync_event.set()  # set = sync allowed; cleared = sync paused during a transaction
-        if transaction_manager is not None:
-            transaction_manager.set_sync_callbacks(
-                pause=lambda: sync_event.clear(),
-                resume=lambda: sync_event.set(),
-            )
-
-        async with mcp_lifespan(fastapi_app):
-            # Startup: build search index in background (non-blocking)
+        async with (
+            events.index_changes(search_engine),
+            mcp_lifespan(fastapi_app),
+            git_session(git_backend, on_content_changed, transaction_manager),
+        ):
             get_metrics().record_server_event("startup")
+            # Startup: scan the store for links in the background, so the
+            # first page view does not wait on rendering every document.
+            link_task = asyncio.create_task(
+                asyncio.to_thread(link_index.snapshot), name="link-index-warmup"
+            )
+            link_task.add_done_callback(_task_done_callback)
+            # Startup: build search index in background (non-blocking)
+            build_task = None
             if search_engine is not None:
 
                 async def _do_build():
-                    files = filesystem.list_all_files()
-                    total = await search_engine.build_index(files)
+                    total = await search_engine.build_index()
                     logger.info(f"Startup search index build complete: {total} chunks")
 
-                task = asyncio.create_task(_do_build())
-                task.add_done_callback(_task_done_callback)
+                build_task = asyncio.create_task(_do_build(), name="search-index-startup")
+                build_task.add_done_callback(_task_done_callback)
 
-            # Start periodic git sync task if configured
-            sync_task = None
-            if git_backend is not None and Config.GIT_SYNC_ENABLED:
-                sync_task = asyncio.create_task(
-                    _git_sync_loop(git_backend, search_engine, sync_event),
-                    name="git-sync",
-                )
-                sync_task.add_done_callback(_task_done_callback)
+            try:
+                yield
+            finally:
+                if build_task is not None:
+                    build_task.cancel()
+                    await asyncio.gather(build_task, return_exceptions=True)
+                get_metrics().record_server_event("shutdown")
+                get_metrics().close()
 
-            yield
-
-            # Shutdown: cancel the sync task gracefully
-            if sync_task is not None and not sync_task.done():
-                sync_task.cancel()
-                try:
-                    await sync_task
-                except asyncio.CancelledError:
-                    pass
-            get_metrics().record_server_event("shutdown")
-            get_metrics().close()
-
-    app = create_api(filesystem, lifespan=_combined_lifespan, search_engine=search_engine)
-    ui_router = create_ui_router(
-        filesystem, search_engine=search_engine, read_only=Config.READ_ONLY,
-        git_backend=git_backend,
+    mcp_only = api_keys_enabled and oauth is None
+    guard_write = guard_content_writes(git_backend if transaction_manager is not None else None)
+    app = create_api(
+        filesystem, lifespan=_combined_lifespan, search_engine=search_engine,
+        emit_event=on_content_changed, public_origin=oauth.public_base_url if oauth else None,
+        mcp_only=mcp_only, guard_write=guard_write,
     )
-    app.include_router(ui_router)
+    app.state.mcp_only = mcp_only
+    if not mcp_only:
+        ui_router = create_ui_router(
+            filesystem, search_engine=search_engine, read_only=Config.READ_ONLY,
+            git_backend=git_backend, link_index=link_index, emit_event=on_content_changed,
+            oauth_enabled=oauth is not None, api_keys_enabled=api_keys_enabled,
+            guard_write=guard_write,
+        )
+        app.include_router(ui_router)
 
     # Serve vendored static assets (highlight.js, mermaid.js, etc.)
     static_dir = Path(__file__).parent / "static"
@@ -371,52 +443,31 @@ def create_app():
 
     app.add_middleware(_MCPSlashMiddleware)
 
-    # Wire event bus: REST mutations emit MCP resource notifications
-    def on_content_changed(event_type: str, path: str, **kwargs: str) -> None:
-        logger.info(f"Content event: {event_type} {path} {kwargs}")
+    if git_backend is not None:
+        from .publication_guard import PublicationBusyError
 
-        # Record content lifecycle metric
-        metric_event = _CONTENT_EVENT_METRIC_MAP.get(event_type)
-        if metric_event:
+        guard = git_backend.live_read_guard()
+
+        @app.middleware("http")
+        async def guard_live_content_reads(request, call_next):
+            path = get_route_path(request.scope)
+            if (
+                request.method not in {"GET", "HEAD"}
+                or not path.startswith(("/api/", "/ui/"))
+                or path in {"/api/health", "/ui/api-keys"}
+                or path.startswith("/ui/api-keys/")
+            ):
+                return await call_next(request)
+            # Validate checkout reads after the handler has assembled its result.
             try:
-                full_path = Config.CONTENT_DIR / path
-                size = full_path.stat().st_size if full_path.is_file() else 0
-            except Exception:
-                size = 0
-            get_metrics().record_content_event(metric_event, path, size_bytes=size)
-
-        # Async bridge: trigger search index updates from sync event bus
-        if search_engine is not None:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                logger.debug("No running event loop; skipping search index update")
-                return
-            if event_type in ("content_created", "content_updated"):
-                task = loop.create_task(
-                    search_engine.index_file(path), name=f"index-{path}"
+                with guard.read():
+                    response = await call_next(request)
+            except PublicationBusyError:
+                return PlainTextResponse(
+                    "The checkout is being updated. Retry this read.",
+                    status_code=503, headers={"Retry-After": "1"},
                 )
-                task.add_done_callback(_task_done_callback)
-            elif event_type == "content_deleted":
-                task = loop.create_task(
-                    search_engine.remove_file(path), name=f"remove-{path}"
-                )
-                task.add_done_callback(_task_done_callback)
-            elif event_type == "content_moved":
-                source_path = kwargs.get("source_path", "")
-                if source_path:
-                    task = loop.create_task(
-                        search_engine.move_file_index(source_path, path),
-                        name=f"move-{source_path}->{path}",
-                    )
-                    task.add_done_callback(_task_done_callback)
-                else:
-                    task = loop.create_task(
-                        search_engine.index_file(path), name=f"index-{path}"
-                    )
-                    task.add_done_callback(_task_done_callback)
-
-    add_listener(on_content_changed)
+            return response
 
     return app
 
@@ -438,8 +489,10 @@ def main():
     app = create_app()
 
     logger.info(f"Server running at http://{Config.HOST}:{Config.PORT}")
-    logger.info(f"API docs at http://{Config.HOST}:{Config.PORT}/docs")
-    logger.info(f"UI at http://{Config.HOST}:{Config.PORT}/ui")
+    if app.docs_url:
+        logger.info(f"API docs at http://{Config.HOST}:{Config.PORT}{app.docs_url}")
+    if not app.state.mcp_only:
+        logger.info(f"UI at http://{Config.HOST}:{Config.PORT}/ui")
     transport_label = "Stateless HTTP" if Config.READ_ONLY else "Streamable HTTP"
     logger.info(f"MCP ({transport_label}) at http://{Config.HOST}:{Config.PORT}/mcp")
     if Config.READ_ONLY:
