@@ -25,6 +25,7 @@ from .document_previews import clean_markdown, html_preview
 from .events import CONTENT_CREATED, CONTENT_DELETED, CONTENT_MOVED, CONTENT_UPDATED, emit
 from .filesystem import FileNotFoundError as FSFileNotFoundError
 from .filesystem import FileSystem, InvalidPathError
+from .http_writes import guard_content_writes
 from .links import EMBED, Backlink, LinkIndex, resolve_embed_src
 from .mcp_server import MIME_TYPES
 
@@ -1868,7 +1869,8 @@ def _sidebar_html(
     read_only: bool = False,
 ) -> str:
     """Build sidebar HTML with header + search + tree."""
-    tree = _build_tree_html(filesystem, active=active)
+    with filesystem.git_metadata_snapshot():
+        tree = _build_tree_html(filesystem, active=active)
     vector_attr = ' data-vector-search="true"' if search_enabled else ""
     placeholder = "Search content\u2026" if search_enabled else "Search files..."
     results_div = '<div id="search-results" class="search-results"></div>' if search_enabled else ""
@@ -2044,6 +2046,7 @@ def create_ui_router(
     emit_event=emit,
     oauth_enabled: bool = False,
     api_keys_enabled: bool = False,
+    guard_write=guard_content_writes(),
 ) -> APIRouter:
     """Create UI router with content browser & editor.
 
@@ -2058,6 +2061,7 @@ def create_ui_router(
             created when omitted.
         oauth_enabled: Show the sign-out link in the shared toolbar.
         api_keys_enabled: Show personal key management when OAuth is also enabled.
+        guard_write: Decorator for serializing validated live content mutations.
 
     Returns:
         FastAPI router for UI
@@ -2116,7 +2120,7 @@ aria-label="Diagram. Arrow keys pan, plus and minus zoom, 0 resets." hidden>
             "X-Content-Type-Options": "nosniff",
         })
 
-    def _is_visible_path(path: str, *, allow_directory: bool = False) -> bool:
+    def _is_visible_path(path: str, *, allow_directory: bool | None = None) -> bool:
         """Apply the content browser's containment, hidden-path, and glob rules."""
         if not path or any(part.startswith(".") for part in PurePosixPath(path).parts):
             return False
@@ -2124,8 +2128,8 @@ aria-label="Diagram. Arrow keys pan, plus and minus zoom, 0 resets." hidden>
             resolved = filesystem._resolve_path(path)
         except (InvalidPathError, ValueError):
             return False
-        if allow_directory and resolved.is_dir():
-            return True
+        if allow_directory is not None and resolved.is_dir():
+            return allow_directory
         return filesystem._matches_patterns(path)
 
     async def _activity_html(scope: str = "", revision_path: str | None = None) -> str:
@@ -2217,7 +2221,7 @@ aria-label="Diagram. Arrow keys pan, plus and minus zoom, 0 resets." hidden>
     @router.get("/ui/history/{path:path}", response_class=HTMLResponse)
     async def ui_history(path: str, revision: str = "") -> str:
         path = path.strip("/")
-        if not _is_visible_path(path):
+        if not _is_visible_path(path, allow_directory=False):
             raise HTTPException(status_code=404, detail="Path not found")
         sidebar = _sidebar_html(filesystem, active=path, search_enabled=_search_enabled,
                                 read_only=read_only)
@@ -2629,6 +2633,7 @@ aria-label="Diagram. Arrow keys pan, plus and minus zoom, 0 resets." hidden>
             return JSONResponse({"error": "Invalid Gantt YAML"}, status_code=400)
 
     @router.put("/ui/gantt-schedule/{path:path}")
+    @guard_write
     async def ui_save_gantt(path: str, schedule: _GanttSchedule):
         if read_only:
             raise HTTPException(403, "This Stash-MCP instance is read-only")
@@ -2808,6 +2813,7 @@ aria-label="Diagram. Arrow keys pan, plus and minus zoom, 0 resets." hidden>
 
     # --- save (handles both create and edit) ---
     @router.post("/ui/save")
+    @guard_write
     async def ui_save(request: Request, path: str = Form(...), content: str = Form(...)):
         """Save file content (create or update)."""
         if read_only:
@@ -2825,6 +2831,7 @@ aria-label="Diagram. Arrow keys pan, plus and minus zoom, 0 resets." hidden>
 
     # --- move / rename ---
     @router.post("/ui/move/{path:path}")
+    @guard_write
     async def ui_move(path: str, destination: str = Form(...)):
         """Move/rename a file and redirect to the new location."""
         if read_only:
@@ -2841,6 +2848,7 @@ aria-label="Diagram. Arrow keys pan, plus and minus zoom, 0 resets." hidden>
 
     # --- delete ---
     @router.post("/ui/delete/{path:path}")
+    @guard_write
     async def ui_delete(path: str):
         """Delete a file and redirect to parent directory."""
         if read_only:

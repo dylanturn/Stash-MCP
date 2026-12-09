@@ -355,11 +355,13 @@ class TestUIActivity:
         with TemporaryDirectory() as tmpdir:
             fs = FileSystem(Path(tmpdir), include_patterns=["*.md"])
             fs.write_file("visible.md", "visible")
+            fs.create_directory("folder.md")
             app = create_api(fs)
             app.include_router(create_ui_router(fs, git_backend=_HistoryGitBackend()))
             client = TestClient(app)
 
             assert client.get("/ui/history/visible.md").status_code == 200
+            assert client.get("/ui/history/folder.md?revision=abcdef1").status_code == 404
             assert client.get("/ui/history/.secret.md").status_code == 404
             assert client.get("/ui/history/excluded.txt").status_code == 404
             assert client.get("/ui/history/%2E%2E/outside.md").status_code == 404

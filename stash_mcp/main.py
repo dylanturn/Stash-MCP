@@ -9,7 +9,7 @@ from pathlib import Path
 import uvicorn
 from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from filelock import Timeout
+from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .api import add_bearer_cors, create_api
@@ -17,6 +17,7 @@ from .api_keys import APIKeySettings, APIKeyStore
 from .config import Config
 from .events import CONTENT_CREATED, CONTENT_DELETED, CONTENT_UPDATED, ContentEvents
 from .filesystem import FileSystem
+from .http_writes import guard_content_writes
 from .links import LinkIndex
 from .mcp_server import create_mcp_server
 from .metrics import get_metrics, init_metrics
@@ -322,6 +323,7 @@ def _build_app(oauth: OAuthSettings | None, *, api_keys_enabled: bool = False):
     git_backend = _create_git_backend()
     if git_backend is not None and search_engine is not None:
         search_engine._git_backend = git_backend
+        search_engine.index_read_guard = git_backend.live_read_guard()
 
     # When git tracking and writes are both active, wrap the filesystem in a
     # TransactionManager so that all mutating MCP tool calls are gated behind
@@ -383,27 +385,31 @@ def _build_app(oauth: OAuthSettings | None, *, api_keys_enabled: bool = False):
             )
             link_task.add_done_callback(_task_done_callback)
             # Startup: build search index in background (non-blocking)
+            build_task = None
             if search_engine is not None:
 
                 async def _do_build():
-                    files = filesystem.list_all_files()
-                    total = await search_engine.build_index(files)
+                    total = await search_engine.build_index()
                     logger.info(f"Startup search index build complete: {total} chunks")
 
-                task = asyncio.create_task(_do_build())
-                task.add_done_callback(_task_done_callback)
+                build_task = asyncio.create_task(_do_build(), name="search-index-startup")
+                build_task.add_done_callback(_task_done_callback)
 
             try:
                 yield
             finally:
+                if build_task is not None:
+                    build_task.cancel()
+                    await asyncio.gather(build_task, return_exceptions=True)
                 get_metrics().record_server_event("shutdown")
                 get_metrics().close()
 
     mcp_only = api_keys_enabled and oauth is None
+    guard_write = guard_content_writes(git_backend if transaction_manager is not None else None)
     app = create_api(
         filesystem, lifespan=_combined_lifespan, search_engine=search_engine,
         emit_event=on_content_changed, public_origin=oauth.public_base_url if oauth else None,
-        mcp_only=mcp_only,
+        mcp_only=mcp_only, guard_write=guard_write,
     )
     app.state.mcp_only = mcp_only
     if not mcp_only:
@@ -411,6 +417,7 @@ def _build_app(oauth: OAuthSettings | None, *, api_keys_enabled: bool = False):
             filesystem, search_engine=search_engine, read_only=Config.READ_ONLY,
             git_backend=git_backend, link_index=link_index, emit_event=on_content_changed,
             oauth_enabled=oauth is not None, api_keys_enabled=api_keys_enabled,
+            guard_write=guard_write,
         )
         app.include_router(ui_router)
 
@@ -442,55 +449,25 @@ def _build_app(oauth: OAuthSettings | None, *, api_keys_enabled: bool = False):
         guard = git_backend.live_read_guard()
 
         @app.middleware("http")
-        async def coordinate_live_content(request, call_next):
-            # REST and UI writes go straight to the served checkout. Serialize
-            # these with the Git checkout update, including across processes.
-            path = request.url.path
+        async def guard_live_content_reads(request, call_next):
+            path = get_route_path(request.scope)
             if (
-                not path.startswith(("/api/", "/ui/"))
+                request.method not in {"GET", "HEAD"}
+                or not path.startswith(("/api/", "/ui/"))
                 or path in {"/api/health", "/ui/api-keys"}
                 or path.startswith("/ui/api-keys/")
             ):
                 return await call_next(request)
-            if request.method in {"GET", "HEAD"}:
-                # These handlers finish rendering or reading the file before
-                # sending headers. Reject a response assembled across revisions.
-                try:
-                    token = guard.start_read()
-                    response = await call_next(request)
-                    guard.finish_read(token)
-                except PublicationBusyError:
-                    return PlainTextResponse(
-                        "The checkout is being updated. Retry this read.",
-                        status_code=503, headers={"Retry-After": "1"},
-                    )
-                return response
-            live_write = path.startswith("/api/content/") or (
-                path.startswith("/ui/") and path != "/ui/parse-gantt"
-            )
-            if transaction_manager is None or request.method == "OPTIONS" or not live_write:
-                return await call_next(request)
-
-            lock = await asyncio.to_thread(git_backend.publication_lock)
-            while True:
-                try:
-                    lock.acquire(timeout=0)
-                    break
-                except Timeout:
-                    # A cancelled request never leaves a worker acquiring a
-                    # lock after the request has gone away.
-                    await asyncio.sleep(0.05)
+            # Validate checkout reads after the handler has assembled its result.
             try:
-                try:
-                    git_backend.check_publication_state()
-                except RuntimeError as exc:
-                    logger.error("Content write paused: %s", exc)
-                    return PlainTextResponse(
-                        "Git publication needs administrator attention", status_code=503
-                    )
-                return await call_next(request)
-            finally:
-                lock.release()
+                with guard.read():
+                    response = await call_next(request)
+            except PublicationBusyError:
+                return PlainTextResponse(
+                    "The checkout is being updated. Retry this read.",
+                    status_code=503, headers={"Retry-After": "1"},
+                )
+            return response
 
     return app
 

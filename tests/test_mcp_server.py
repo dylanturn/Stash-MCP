@@ -1,6 +1,7 @@
 """Tests for MCP server implementation."""
 
 import hashlib
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -137,6 +138,29 @@ async def test_git_worktree_file_excluded_from_mcp_tools_and_resources(temp_fs):
         blocked, allowed = result.data["results"]
         assert blocked["error"] and blocked["content"] is None
         assert allowed["error"] is None and allowed["content"] == "Public guide"
+
+
+async def test_live_resource_list_omits_relocated_git_metadata(temp_fs):
+    from fastmcp import Client
+    from mcp.shared.exceptions import McpError
+
+    temp_fs.write_file("README.md", "# Public guide")
+    temp_fs.write_file("catalog/README.md", "# Old catalog title")
+    # Leave Git tracking off: this server registered both resources at startup.
+    async with Client(create_mcp_server(temp_fs)) as client:
+        assert {item.description for item in await client.list_resources()} == {
+            "Public guide", "Old catalog title",
+        }
+        subprocess.run(
+            ["git", "init", "-q", "--separate-git-dir", temp_fs.content_dir / "catalog",
+             temp_fs.content_dir], check=True,
+        )
+        visible = await client.list_resources()
+        assert [(item.name, item.description) for item in visible] == [
+            ("README.md", "Public guide"),
+        ]
+        with pytest.raises(McpError):
+            await client.read_resource("stash://catalog/README.md")
 
 
 # --- Tool tests ---
@@ -2125,6 +2149,7 @@ async def test_server_instructions_mention_link_tools(mcp_server):
 
 async def test_git_tools_read_canonical_content_paths(tmp_path):
     from fastmcp import Client
+    from fastmcp.exceptions import ToolError
 
     from stash_mcp.git_backend import GitBackend
     from tests.test_transactions import _init_repo
@@ -2141,6 +2166,8 @@ async def test_git_tools_read_canonical_content_paths(tmp_path):
         assert "Add versioned guide" in history.content[0].text
         diff = await client.call_tool("diff_content", {"path": "/guide.md", "ref": "HEAD"})
         assert "+updated" in diff.content[0].text
+        with pytest.raises(ToolError, match="Select a file"):
+            await client.call_tool("diff_content", {"path": "guides", "ref": "HEAD"})
         blame = await client.call_tool("blame_content", {"path": "guide.md"})
         assert "updated" in blame.content[0].text
 

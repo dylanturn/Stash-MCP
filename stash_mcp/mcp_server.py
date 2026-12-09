@@ -574,14 +574,15 @@ def create_mcp_server(
     public_reads = git_backend.live_read_guard() if git_backend is not None else None
 
     @contextmanager
-    def read_guard(*, committed_only: bool = False):
+    def read_guard(*, committed_only: bool = False, scan_files: bool = False):
         view = tm.current_filesystem() if tm is not None and not committed_only else published_fs
         check = (
             public_reads.read()
             if view is published_fs and public_reads is not None
             else nullcontext()
         )
-        with check:
+        layout = view.git_metadata_snapshot() if scan_files else nullcontext()
+        with check, layout:
             try:
                 yield
             finally:
@@ -663,7 +664,9 @@ def create_mcp_server(
                 t0 = time.perf_counter()
                 try:
                     scope = (
-                        read_guard(committed_only=committed_only)
+                        read_guard(
+                            committed_only=committed_only, scan_files=tool_name == "find_content",
+                        )
                         if reads_content else nullcontext()
                     )
                     with scope:
@@ -717,31 +720,49 @@ def create_mcp_server(
         )
 
     def list_readmes(visible_fs: FileSystem) -> list[FunctionResource]:
-        return [
-            make_resource(path, visible_fs)
-            for path in visible_fs.list_all_files()
-            if _is_resource_file(path)
-        ]
+        with visible_fs.git_metadata_snapshot():
+            return [
+                make_resource(path, visible_fs)
+                for path in visible_fs.list_all_files()
+                if _is_resource_file(path)
+            ]
 
     for resource in list_readmes(published_fs):
         mcp.add_resource(resource)
 
-    if public_reads is not None:
-        class GitResources(Middleware):
-            async def on_list_resources(self, context, call_next):
-                # Another process can publish to the shared checkout between requests.
-                with read_guard():
-                    view = tm.current_filesystem() if tm is not None else published_fs
-                    return await asyncio.to_thread(list_readmes, view)
+    def visible_registered(resources):
+        # Even without Git tracking, the operator can change the checkout layout
+        # or retarget an alias. Revalidate registered names and their cached titles.
+        with published_fs.git_metadata_snapshot():
+            visible = []
+            for resource in resources:
+                if resource.uri.scheme != "stash" or not _is_resource_file(resource.name):
+                    visible.append(resource)
+                elif published_fs.is_discoverable(resource.name):
+                    visible.append(make_resource(resource.name, published_fs))
+            return visible
 
-            async def on_read_resource(self, context, call_next):
-                with read_guard():
-                    return await call_next(context)
+    class ContentResources(Middleware):
+        async def on_list_resources(self, context, call_next):
+            if public_reads is None:
+                resources = await call_next(context)
+                return await asyncio.to_thread(visible_registered, resources)
+            # Another process can publish to the shared checkout between requests.
+            with read_guard():
+                view = tm.current_filesystem() if tm is not None else published_fs
+                return await asyncio.to_thread(list_readmes, view)
 
-        mcp.add_middleware(GitResources())
+        async def on_read_resource(self, context, call_next):
+            with read_guard():
+                return await call_next(context)
+
+    mcp.add_middleware(ContentResources())
+
+    def visible_readme(path: str) -> bool:
+        return _is_resource_file(path) and published_fs.is_discoverable(path)
 
     def _register_resource(path: str) -> bool:
-        if not _is_resource_file(path):
+        if not visible_readme(path):
             return False
         mcp.add_resource(make_resource(path, published_fs))
         return True
@@ -792,7 +813,7 @@ def create_mcp_server(
         if tm is not None:
             return False  # Draft changes are announced together after publication.
         list_changed = publish_change(event_type, path, source)
-        if event_type == CONTENT_UPDATED and _is_resource_file(path):
+        if event_type == CONTENT_UPDATED and visible_readme(path):
             await ctx.session.send_resource_updated(uri=resource_uri(path))
         if list_changed and not batch:
             await ctx.send_resource_list_changed()
@@ -806,7 +827,7 @@ def create_mcp_server(
             for change in changes:
                 event_type = statuses[change.status]
                 list_changed = publish_change(event_type, change.path) or list_changed
-                if event_type == CONTENT_UPDATED and _is_resource_file(change.path):
+                if event_type == CONTENT_UPDATED and visible_readme(change.path):
                     updated.append(change.path)
             if list_changed or updated:
                 ctx = get_context()
@@ -1622,7 +1643,7 @@ def create_mcp_server(
                 continue
             if types_list and not any(fp.endswith(ext) for ext in types_list):
                 continue
-            content = await asyncio.to_thread(filesystem.try_read_text, fp)
+            content = await asyncio.to_thread(filesystem.try_read_text, fp, discoverable_only=True)
             if content is None:
                 continue
             files_scanned += 1
@@ -1934,6 +1955,9 @@ def create_mcp_server(
                     t.strip() for t in file_types.split(",") if t.strip()
                 ]
 
+            # A cold floor can await remote embedding calls. Retrieve and
+            # validate snippets after that wait, just as the REST endpoint does.
+            floor = await search_engine.noise_floor("question")
             t0 = time.perf_counter()
             results = await search_engine.search(
                 query, max_results=max_results, file_types=types_list
@@ -1948,7 +1972,6 @@ def create_mcp_server(
             if not results:
                 return "No results found."
 
-            floor = await search_engine.noise_floor("question")
             similarities = [r.similarity for r in results if r.similarity is not None]
             lines = []
             if floor is not None and similarities and max(similarities) < floor:
@@ -1989,11 +2012,17 @@ def create_mcp_server(
 
         def working_tree_file(path: str):
             view = tm.current_filesystem() if tm is not None else published_fs
+            # Git expands a directory pathspec to every tracked descendant.
+            # A file diff must not include a nested administrative directory.
+            full = view._resolve_path(path)
+            if full.is_dir():
+                raise ValueError("Select a file for diff or blame.")
+            relative = full.relative_to(view.content_dir).as_posix()
             if view is published_fs:
-                return git_backend, git_path(view, path)
+                return git_backend, relative
             from .git_backend import GitBackend
 
-            return GitBackend(view.content_dir), git_path(view, path)
+            return GitBackend(view.content_dir), relative
 
         @mcp.tool(
             annotations=ToolAnnotations(

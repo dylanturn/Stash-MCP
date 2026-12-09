@@ -55,6 +55,7 @@ class ContentEvents:
             return
 
         queue = asyncio.Queue()
+        engine.index_shutdown = asyncio.Event()
 
         async def consume():
             while (change := await queue.get()) is not None:
@@ -74,6 +75,9 @@ class ContentEvents:
         try:
             yield
         finally:
+            # Drain ordinary changes. An indexer blocked by an unfinished Git
+            # operation may stop retrying here; startup reconciles it next time.
+            engine.index_shutdown.set()
             self._queue = None
             queue.put_nowait(None)
             await worker

@@ -690,7 +690,7 @@ def test_network_operations_use_git_url_scoping_and_never_persist_tokens(tmp_pat
 
     def network_probe(args, **kwargs):
         assert all(token not in arg for arg in args)
-        op = next((arg for arg in args if arg in ("clone", "pull", "push")), None)
+        op = next((arg for arg in args if arg in ("clone", "fetch", "push")), None)
         if op is None:
             return real_run(args, **kwargs)
         observed.append(op)
@@ -718,7 +718,7 @@ def test_network_operations_use_git_url_scoping_and_never_persist_tokens(tmp_pat
     with pytest.raises(RuntimeError, match="git push failed") as err:
         backend.push("origin", "main")
     assert token not in str(err.value)
-    assert observed == ["clone", "pull", "push"]
+    assert observed == ["clone", "fetch", "push"]
     assert not (repo / ".git" / "stash-credential-helper.sh").exists()
 
 

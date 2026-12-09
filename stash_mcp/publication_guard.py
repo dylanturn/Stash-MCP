@@ -1,4 +1,4 @@
-"""Optimistic live-content reads across Git transaction publications."""
+"""Optimistic live-content reads across Git transaction publications and pulls."""
 
 import os
 import tempfile
@@ -13,6 +13,10 @@ _JOURNAL = "stash-publication.json"
 
 class PublicationBusyError(RuntimeError):
     """The caller must discard its buffered read and try again."""
+
+
+class PublicationInProgressError(PublicationBusyError):
+    """A checkout operation or its recovery interrupted a read."""
 
 
 def advance_generation(admin: Path) -> None:
@@ -58,7 +62,7 @@ class LiveReadGuard:
                 if len(generation) != 16:
                     raise PublicationBusyError("Invalid Git publication generation.")
             except FileNotFoundError:
-                generation = None  # No private transaction has ever published here.
+                generation = None  # No fenced checkout update has started here.
             # Check *after* sampling the generation. An already advanced epoch
             # may still be in the middle of a multi-file checkout.
             try:
@@ -67,11 +71,13 @@ class LiveReadGuard:
                 return generation
         except OSError as exc:
             raise PublicationBusyError("Cannot check Git publication state. Retry.") from exc
-        raise PublicationBusyError("Git publication is in progress or needs recovery. Retry.")
+        raise PublicationInProgressError("Git publication is in progress or needs recovery. Retry.")
 
     def finish_read(self, generation: bytes | None) -> None:
         if self.start_read() != generation:
-            raise PublicationBusyError("Git published changes during this read. Retry the read.")
+            raise PublicationInProgressError(
+                "Git published changes during this read. Retry the read."
+            )
 
     @contextmanager
     def read(self) -> Iterator[None]:

@@ -356,6 +356,8 @@ environment:
 
 Set `STASH_GIT_TRACKING=true` to enable Git-aware features. Point the content directory at the root of a Git working tree. Create an initial commit before starting the first transaction.
 
+Stash reserves Git administrative directories across content tools, previews, and search, including when Git stores them under another name or shares them across linked worktrees. Regular documents in a nested repository remain available. These content boundaries also apply when Git tracking is off. On first access Stash scans the store's directory layout. It reuses that information for subsequent reads and checks for layout changes.
+
 What it enables:
 
 - Three additional MCP tools: `log_content`, `diff_content`, and `blame_content`
@@ -372,6 +374,8 @@ environment:
 Set `STASH_GIT_SYNC_ENABLED=true` to have the server periodically pull from a remote git repository. Requires `STASH_GIT_TRACKING=true`.
 
 The server pulls from `STASH_GIT_SYNC_REMOTE`/`STASH_GIT_SYNC_BRANCH` every `STASH_GIT_SYNC_INTERVAL` seconds.
+
+While a pull updates the checkout, live reads can return a retryable error. HTTP clients receive 503 with `Retry-After`. If a pull stops with a possibly incomplete checkout, Stash keeps reads and content writes paused. To recover, stop the Stash processes that share the checkout and wait for Git to exit. Inspect the working tree, index, and any affected submodules. Finish or abort the Git operation and verify that the checkout contains the intended files, including local edits. Then remove the `stash-publication.json` journal at the path given in the server log and restart Stash.
 
 **Authentication.** Set `STASH_GIT_SYNC_TOKEN` in the server environment for HTTPS authentication. Stash supplies the token to Git when it contacts the configured repository. Keep the token available on restart.
 
@@ -409,7 +413,7 @@ Workflow:
 3. Call `commit_content_transaction` with a message to publish the changed paths together. Stash checks the branch, the starting commit, and live edits to those paths. A conflict keeps the draft open so the owner can inspect or abort it. Unrelated staged, unstaged, and untracked files stay intact.
 4. To abandon the draft, call `abort_content_transaction`. An abort or inactivity timeout removes the private checkout, including new uploads.
 
-When several Stash processes serve the same checkout, enable `STASH_GIT_TRACKING=true` on every process that needs consistent live reads, including read-only replicas. Each process needs read access to the publication state in the checkout's Git directory. If a read overlaps publication and could contain files from two revisions, Stash returns a retryable error. Repeat the read after publication finishes.
+When several Stash processes serve the same checkout, enable `STASH_GIT_TRACKING=true` on every process that needs consistent live reads, including read-only replicas. Each process needs read access to the publication state in the checkout's Git directory. Retry a read that overlaps a transaction publication or Git pull after the update finishes. HTTP content writes acquire the shared writer lock after the request body has been received and validated.
 
 **Concurrency and retries.** Each server process admits one draft at a time. Git publication, background pulls, and Stash's direct HTTP writes coordinate through a lock in the checkout's Git directory. An idle draft expires after `STASH_TRANSACTION_TIMEOUT` seconds. If a push fails after local publication, Stash returns the published commit SHA. Retrying commit from the same session with the transaction ID retries that push. After a forced process termination an administrator can remove the abandoned `stash-mcp-draft-*` directory from temporary storage once the owning process has exited.
 

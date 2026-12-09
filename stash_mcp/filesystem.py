@@ -3,8 +3,11 @@
 import fnmatch
 import logging
 import os
+from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
+
+from .git_metadata import GitLayoutChangedError, GitLayoutError, GitMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +27,10 @@ class InvalidPathError(FileSystemError):
     pass
 
 
+class ContentLayoutChangedError(InvalidPathError):
+    """A fresh filesystem read can retry against the new Git layout."""
+
+
 def _check_git_path(path: Path) -> None:
     if any(part.casefold() == ".git" for part in path.parts):
         raise InvalidPathError("Git administrative paths are not content")
@@ -32,20 +39,64 @@ def _check_git_path(path: Path) -> None:
 class FileSystem:
     """Manages filesystem operations for content storage."""
 
-    def __init__(self, content_dir: Path, include_patterns: list[str] | None = None):
+    def __init__(
+        self, content_dir: Path, include_patterns: list[str] | None = None,
+        *, protected_checkout: "FileSystem | None" = None,
+    ):
         """Initialize filesystem layer.
 
         Args:
             content_dir: Root directory for content storage
             include_patterns: Optional glob patterns to filter discovered files
         """
+        _check_git_path(content_dir.absolute())
         self.content_dir = content_dir.resolve()
         _check_git_path(self.content_dir)
         self.content_dir.mkdir(parents=True, exist_ok=True)
         self.include_patterns = include_patterns
+        self._metadata = GitMetadata(self.content_dir)
+        self._protected_checkout = protected_checkout
         logger.info(f"Filesystem initialized with content_dir: {self.content_dir}")
         if include_patterns:
             logger.info(f"Content path patterns: {include_patterns}")
+
+    @contextmanager
+    def git_metadata_snapshot(self):
+        """Validate one Git layout for a short operation involving many content paths."""
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(self._metadata.snapshot())
+                if self._protected_checkout is not None:
+                    stack.enter_context(self._protected_checkout.git_metadata_snapshot())
+                yield
+        except GitLayoutChangedError as exc:
+            raise ContentLayoutChangedError(str(exc)) from exc
+        except GitLayoutError as exc:
+            raise InvalidPathError(str(exc)) from exc
+
+    def _check_metadata(self, *paths: Path, moving_directory: bool = False) -> None:
+        try:
+            protected = self._metadata.paths()
+        except GitLayoutChangedError as exc:
+            raise ContentLayoutChangedError(str(exc)) from exc
+        except GitLayoutError as exc:
+            raise InvalidPathError(str(exc)) from exc
+        for path in paths:
+            if path in protected or any(parent in protected for parent in path.parents):
+                raise InvalidPathError("Git administrative paths are not content")
+            if moving_directory and any(entry.is_relative_to(path) for entry in protected):
+                raise InvalidPathError("Cannot move a directory containing Git metadata")
+
+    def _check_live_metadata(self, relative: Path, *, moving_directory: bool = False) -> None:
+        if self._protected_checkout is not None:
+            live = self._protected_checkout
+            try:
+                lexical = live.content_dir / relative
+                actual = lexical.resolve()
+                _check_git_path(actual.relative_to(live.content_dir))
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise InvalidPathError("Cannot resolve corresponding published path") from exc
+            live._check_metadata(lexical, actual, moving_directory=moving_directory)
 
     def _resolve_path(self, relative_path: str) -> Path:
         """Resolve and validate a relative path.
@@ -79,6 +130,10 @@ class FileSystem:
             raise InvalidPathError(f"Path '{relative_path}' is outside content directory")
 
         _check_git_path(resolved)
+        self._check_metadata(self.content_dir / requested, full_path)
+        self._check_live_metadata(requested)
+        if requested != resolved:
+            self._check_live_metadata(resolved)
         return full_path
 
     def _discoverable_file_path(self, relative_path: str) -> Path | None:
@@ -159,6 +214,10 @@ class FileSystem:
             FileNotFoundError: If path doesn't exist
             InvalidPathError: If path is invalid
         """
+        with self.git_metadata_snapshot():
+            return self._list_files(relative_path)
+
+    def _list_files(self, relative_path: str) -> list[tuple[str, bool]]:
         full_path = self._resolve_path(relative_path)
 
         if not full_path.exists():
@@ -224,6 +283,10 @@ class FileSystem:
         Raises:
             InvalidPathError: If path is invalid
         """
+        with self.git_metadata_snapshot():
+            return self._list_all_files(relative_path)
+
+    def _list_all_files(self, relative_path: str) -> list[str]:
         full_path = self._resolve_path(relative_path)
 
         if not full_path.exists():
@@ -252,7 +315,16 @@ class FileSystem:
 
         files = []
         for parent, directories, names in full_path.walk():
-            directories[:] = [name for name in directories if not name.startswith(".")]
+            visible_dirs = []
+            for name in directories:
+                if name.startswith("."):
+                    continue
+                try:
+                    self._resolve_path((parent / name).relative_to(self.content_dir).as_posix())
+                except InvalidPathError:
+                    continue
+                visible_dirs.append(name)
+            directories[:] = visible_dirs
             for name in names:
                 rel_path = (parent / name).relative_to(self.content_dir).as_posix()
                 if self.is_discoverable(rel_path):
@@ -481,6 +553,14 @@ class FileSystem:
 
         if dst_full.exists():
             raise FileSystemError(f"Destination '{dest_path}' already exists")
+
+        with self.git_metadata_snapshot():
+            self._check_metadata(src_full, dst_full, moving_directory=True)
+            for relative in {
+                Path(source_path.lstrip("/")), Path(dest_path.lstrip("/")),
+                src_full.relative_to(self.content_dir), dst_full.relative_to(self.content_dir),
+            }:
+                self._check_live_metadata(relative, moving_directory=True)
 
         # A rename moves even hidden entries omitted from content discovery.
         # Protect nested repositories, including worktrees with a .git file.
