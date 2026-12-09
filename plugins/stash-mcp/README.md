@@ -21,7 +21,7 @@ The plugin connects to a running Stash-MCP instance over HTTP. Start one with Do
 
 ```bash
 docker run -d \
-  -p 8000:8000 \
+  -p 127.0.0.1:8000:8000 \
   -v /path/to/your/content:/data/content \
   -e STASH_SEARCH_ENABLED=true \
   -e STASH_GIT_TRACKING=true \

@@ -12,7 +12,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .api import create_api
 from .config import Config
-from .events import CONTENT_CREATED, CONTENT_DELETED, CONTENT_UPDATED, add_listener, emit
+from .events import CONTENT_CREATED, CONTENT_DELETED, CONTENT_UPDATED, ContentEvents
 from .filesystem import FileSystem
 from .links import LinkIndex
 from .mcp_server import create_mcp_server
@@ -80,8 +80,7 @@ def _maybe_clone_repo() -> None:
     from .git_backend import GitBackend
 
     logger.info(
-        "Cloning %s (branch=%s) into %s",
-        clone_url,
+        "Cloning branch %s into %s",
         clone_branch,
         content_dir,
     )
@@ -173,14 +172,18 @@ def _create_git_backend():
         )
         raise SystemExit(1)
 
-    if not Config.GIT_TRACKING:
-        return None
-
     from .git_backend import GitBackend
+
+    if not Config.GIT_TRACKING:
+        GitBackend.remove_legacy_credentials(Config.CONTENT_DIR)
+        return None
 
     backend = GitBackend(
         Config.CONTENT_DIR,
-        sync_token=Config.GIT_SYNC_TOKEN,
+        sync_token=Config.GIT_SYNC_TOKEN or (
+            Config.GIT_CLONE_TOKEN if Config.GIT_CLONE_URL else None
+        ),
+        credential_url=Config.GIT_SYNC_URL if Config.GIT_SYNC_TOKEN else Config.GIT_CLONE_URL,
         author_default=Config.GIT_AUTHOR_DEFAULT,
     )
 
@@ -220,7 +223,7 @@ def _task_done_callback(task: asyncio.Task) -> None:
 
 
 async def _git_sync_loop(
-    git_backend, search_engine, sync_event: asyncio.Event | None = None
+    git_backend, emit_event, sync_event: asyncio.Event | None = None
 ) -> None:
     """Periodic git pull task.  Runs until cancelled."""
     remote = Config.GIT_SYNC_REMOTE
@@ -235,11 +238,11 @@ async def _git_sync_loop(
                 if result.success:
                     logger.info("Git sync: %s", result.message or "up to date")
                     for path in result.added_files:
-                        emit(CONTENT_CREATED, path)
+                        emit_event(CONTENT_CREATED, path)
                     for path in result.modified_files:
-                        emit(CONTENT_UPDATED, path)
+                        emit_event(CONTENT_UPDATED, path)
                     for path in result.deleted_files:
-                        emit(CONTENT_DELETED, path)
+                        emit_event(CONTENT_DELETED, path)
                 else:
                     logger.warning("Git sync pull failed: %s", result.message)
             else:
@@ -286,6 +289,23 @@ def create_app():
         transaction_manager = TransactionManager(filesystem, git_backend)
         fs_for_mcp = transaction_manager
 
+    events = ContentEvents()
+
+    def on_content_changed(event_type: str, path: str, **kwargs: str) -> None:
+        logger.info(f"Content event: {event_type} {path} {kwargs}")
+
+        # Record content lifecycle metric
+        metric_event = _CONTENT_EVENT_METRIC_MAP.get(event_type)
+        if metric_event:
+            try:
+                full_path = filesystem._resolve_path(path)
+                size = full_path.stat().st_size if full_path.is_file() else 0
+            except Exception:
+                size = 0
+            get_metrics().record_content_event(metric_event, path, size_bytes=size)
+
+        events.emit(event_type, path, **kwargs)
+
     # Create MCP http app first so we can wire its lifespan into FastAPI.
     # In read-only mode, use stateless HTTP so each request is self-contained
     # and any pod can serve any client (safe for horizontal scaling).
@@ -293,7 +313,8 @@ def create_app():
     # scanned once however it is queried.
     link_index = LinkIndex(filesystem)
     mcp = create_mcp_server(
-        fs_for_mcp, search_engine=search_engine, git_backend=git_backend, link_index=link_index
+        fs_for_mcp, search_engine=search_engine, git_backend=git_backend,
+        link_index=link_index, emit_event=on_content_changed,
     )
     mcp_http_app = mcp.http_app(path="/", stateless_http=Config.READ_ONLY)
 
@@ -314,7 +335,7 @@ def create_app():
                 resume=lambda: sync_event.set(),
             )
 
-        async with mcp_lifespan(fastapi_app):
+        async with events.index_changes(search_engine), mcp_lifespan(fastapi_app):
             get_metrics().record_server_event("startup")
             # Startup: scan the store for links in the background, so the
             # first page view does not wait on rendering every document.
@@ -337,27 +358,31 @@ def create_app():
             sync_task = None
             if git_backend is not None and Config.GIT_SYNC_ENABLED:
                 sync_task = asyncio.create_task(
-                    _git_sync_loop(git_backend, search_engine, sync_event),
+                    _git_sync_loop(git_backend, on_content_changed, sync_event),
                     name="git-sync",
                 )
                 sync_task.add_done_callback(_task_done_callback)
 
-            yield
+            try:
+                yield
+            finally:
+                # Shutdown: cancel the sync task gracefully
+                if sync_task is not None and not sync_task.done():
+                    sync_task.cancel()
+                    try:
+                        await sync_task
+                    except asyncio.CancelledError:
+                        pass
+                get_metrics().record_server_event("shutdown")
+                get_metrics().close()
 
-            # Shutdown: cancel the sync task gracefully
-            if sync_task is not None and not sync_task.done():
-                sync_task.cancel()
-                try:
-                    await sync_task
-                except asyncio.CancelledError:
-                    pass
-            get_metrics().record_server_event("shutdown")
-            get_metrics().close()
-
-    app = create_api(filesystem, lifespan=_combined_lifespan, search_engine=search_engine)
+    app = create_api(
+        filesystem, lifespan=_combined_lifespan, search_engine=search_engine,
+        emit_event=on_content_changed,
+    )
     ui_router = create_ui_router(
         filesystem, search_engine=search_engine, read_only=Config.READ_ONLY,
-        git_backend=git_backend, link_index=link_index,
+        git_backend=git_backend, link_index=link_index, emit_event=on_content_changed,
     )
     app.include_router(ui_router)
 
@@ -382,53 +407,6 @@ def create_app():
             await self.app(scope, receive, send)
 
     app.add_middleware(_MCPSlashMiddleware)
-
-    # Wire event bus: REST mutations emit MCP resource notifications
-    def on_content_changed(event_type: str, path: str, **kwargs: str) -> None:
-        logger.info(f"Content event: {event_type} {path} {kwargs}")
-
-        # Record content lifecycle metric
-        metric_event = _CONTENT_EVENT_METRIC_MAP.get(event_type)
-        if metric_event:
-            try:
-                full_path = Config.CONTENT_DIR / path
-                size = full_path.stat().st_size if full_path.is_file() else 0
-            except Exception:
-                size = 0
-            get_metrics().record_content_event(metric_event, path, size_bytes=size)
-
-        # Async bridge: trigger search index updates from sync event bus
-        if search_engine is not None:
-            try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                logger.debug("No running event loop; skipping search index update")
-                return
-            if event_type in ("content_created", "content_updated"):
-                task = loop.create_task(
-                    search_engine.index_file(path), name=f"index-{path}"
-                )
-                task.add_done_callback(_task_done_callback)
-            elif event_type == "content_deleted":
-                task = loop.create_task(
-                    search_engine.remove_file(path), name=f"remove-{path}"
-                )
-                task.add_done_callback(_task_done_callback)
-            elif event_type == "content_moved":
-                source_path = kwargs.get("source_path", "")
-                if source_path:
-                    task = loop.create_task(
-                        search_engine.move_file_index(source_path, path),
-                        name=f"move-{source_path}->{path}",
-                    )
-                    task.add_done_callback(_task_done_callback)
-                else:
-                    task = loop.create_task(
-                        search_engine.index_file(path), name=f"index-{path}"
-                    )
-                    task.add_done_callback(_task_done_callback)
-
-    add_listener(on_content_changed)
 
     return app
 

@@ -6,6 +6,7 @@ import os
 import sys
 
 from .config import Config
+from .events import ContentEvents
 from .filesystem import FileSystem
 from .mcp_server import create_mcp_server
 from .metrics import get_metrics, init_metrics
@@ -40,8 +41,7 @@ def _maybe_clone_repo() -> None:
     from .git_backend import GitBackend
 
     logger.info(
-        "Cloning %s (branch=%s) into %s",
-        Config.GIT_CLONE_URL,
+        "Cloning branch %s into %s",
         Config.GIT_CLONE_BRANCH,
         content_dir,
     )
@@ -110,14 +110,18 @@ def _create_search_engine(filesystem: FileSystem):
 
 def _create_git_backend():
     """Validate git config and return a GitBackend, or None if tracking is off."""
-    if not Config.GIT_TRACKING:
-        return None
-
     from .git_backend import GitBackend
+
+    if not Config.GIT_TRACKING:
+        GitBackend.remove_legacy_credentials(Config.CONTENT_DIR)
+        return None
 
     backend = GitBackend(
         Config.CONTENT_DIR,
-        sync_token=Config.GIT_SYNC_TOKEN,
+        sync_token=Config.GIT_SYNC_TOKEN or (
+            Config.GIT_CLONE_TOKEN if Config.GIT_CLONE_URL else None
+        ),
+        credential_url=Config.GIT_SYNC_URL if Config.GIT_SYNC_TOKEN else Config.GIT_CLONE_URL,
         author_default=Config.GIT_AUTHOR_DEFAULT,
     )
 
@@ -161,7 +165,10 @@ async def main():
     git_backend = _create_git_backend()
 
     # Create FastMCP server and run with stdio transport
-    mcp = create_mcp_server(filesystem, search_engine=search_engine, git_backend=git_backend)
+    events = ContentEvents()
+    mcp = create_mcp_server(
+        filesystem, search_engine=search_engine, git_backend=git_backend, emit_event=events.emit
+    )
 
     if search_engine is not None:
         files = filesystem.list_all_files()
@@ -171,14 +178,15 @@ async def main():
     get_metrics().record_server_event("startup")
     logger.info(f"Server running with content dir: {Config.CONTENT_DIR}")
     try:
-        await mcp.run_stdio_async()
+        async with events.index_changes(search_engine):
+            await mcp.run_stdio_async()
     finally:
         get_metrics().record_server_event("shutdown")
         get_metrics().close()
 
 
 def run():
-    """Synchronous entry point for stdio MCP transport (used by uvx/extensions)."""
+    """Synchronous entry point for the standalone stdio MCP server."""
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

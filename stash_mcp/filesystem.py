@@ -1,7 +1,9 @@
 """Filesystem layer for content management."""
 
+import fnmatch
 import logging
-import re
+import os
+from functools import cache
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -22,6 +24,11 @@ class InvalidPathError(FileSystemError):
     pass
 
 
+def _check_git_path(path: Path) -> None:
+    if any(part.casefold() == ".git" for part in path.parts):
+        raise InvalidPathError("Git administrative paths are not content")
+
+
 class FileSystem:
     """Manages filesystem operations for content storage."""
 
@@ -33,6 +40,7 @@ class FileSystem:
             include_patterns: Optional glob patterns to filter discovered files
         """
         self.content_dir = content_dir.resolve()
+        _check_git_path(self.content_dir)
         self.content_dir.mkdir(parents=True, exist_ok=True)
         self.include_patterns = include_patterns
         logger.info(f"Filesystem initialized with content_dir: {self.content_dir}")
@@ -55,53 +63,49 @@ class FileSystem:
         if relative_path.startswith("/"):
             relative_path = relative_path[1:]
 
-        # Resolve the full path
-        full_path = (self.content_dir / relative_path).resolve()
+        # Both spellings matter: a user-supplied name may enter .git directly
+        # or an otherwise ordinary symlink may point into it.
+        requested = Path(relative_path)
+        _check_git_path(requested)
+        try:
+            full_path = (self.content_dir / requested).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise InvalidPathError(f"Cannot resolve path '{relative_path}'") from exc
 
         # Security check: ensure path is within content_dir
         try:
-            full_path.relative_to(self.content_dir)
+            resolved = full_path.relative_to(self.content_dir)
         except ValueError:
             raise InvalidPathError(f"Path '{relative_path}' is outside content directory")
 
+        _check_git_path(resolved)
         return full_path
 
-    @staticmethod
-    def _glob_to_regex(pattern: str) -> re.Pattern[str]:
-        """Convert a glob pattern to a regex.
+    def _discoverable_file_path(self, relative_path: str) -> Path | None:
+        """Return the confined regular file visible under both names of an alias."""
+        requested = Path(os.path.normpath(relative_path.lstrip("/")))
+        try:
+            full_path = self._resolve_path(relative_path)
+            resolved = full_path.relative_to(self.content_dir)
+            for name in {requested, resolved}:
+                if any(part.startswith(".") for part in name.parts):
+                    return None
+                if not self._matches_patterns(name.as_posix()):
+                    return None
+            return full_path if full_path.is_file() else None
+        except (InvalidPathError, OSError):
+            return None
 
-        Handles *, ?, and ** (zero or more path segments).
-        """
-        i = 0
-        n = len(pattern)
-        res = ""
-        while i < n:
-            c = pattern[i]
-            if c == "*":
-                if i + 1 < n and pattern[i + 1] == "*":
-                    i += 2
-                    if i < n and pattern[i] == "/":
-                        i += 1
-                        res += "(?:.+/)?"
-                    else:
-                        res += ".*"
-                else:
-                    res += "[^/]*"
-                    i += 1
-            elif c == "?":
-                res += "[^/]"
-                i += 1
-            else:
-                res += re.escape(c)
-                i += 1
-        return re.compile(res + r"\Z")
+    def is_discoverable(self, relative_path: str) -> bool:
+        """Whether discovery and search may expose this file."""
+        return self._discoverable_file_path(relative_path) is not None
 
     @staticmethod
     def _glob_pattern(pattern: str) -> str:
         """Return the pattern to hand to ``Path.glob`` for an include pattern.
 
         A pattern whose last segment is ``**`` means "every file beneath
-        here", which is how ``_glob_to_regex`` reads it. ``Path.glob`` only
+        here", which is how ``_matches_patterns`` reads it. ``Path.glob`` only
         agrees from Python 3.13; before that a trailing ``**`` matches
         directories alone, so the listing came back empty. Appending ``/*``
         selects the same files on every version.
@@ -117,8 +121,25 @@ class FileSystem:
         """
         if not self.include_patterns:
             return True
+        parts = Path(relative_path).parts
+
+        @cache
+        def matches(index: int, pattern: tuple[str, ...]) -> bool:
+            if not pattern:
+                return index == len(parts)
+            segment, rest = pattern[0], pattern[1:]
+            if segment == "**":
+                return matches(index, rest) or (
+                    index < len(parts) and matches(index + 1, pattern)
+                )
+            return (
+                index < len(parts)
+                and fnmatch.fnmatch(parts[index], segment)
+                and matches(index + 1, rest)
+            )
+
         return any(
-            self._glob_to_regex(pattern).match(relative_path)
+            matches(0, Path(self._glob_pattern(pattern)).parts)
             for pattern in self.include_patterns
         )
 
@@ -151,7 +172,15 @@ class FileSystem:
             for item in sorted(full_path.iterdir()):
                 if item.name.startswith("."):
                     continue
-                items.append((item.name, item.is_dir()))
+                try:
+                    child = self._resolve_path(item.relative_to(self.content_dir).as_posix())
+                except InvalidPathError:
+                    continue
+                if item.is_symlink() and any(
+                    part.startswith(".") for part in child.relative_to(self.content_dir).parts
+                ):
+                    continue
+                items.append((item.name, child.is_dir()))
             return items
 
         # With patterns: derive visible entries from all matching files
@@ -201,7 +230,7 @@ class FileSystem:
             return []
 
         if full_path.is_file():
-            if self._matches_patterns(relative_path):
+            if self.is_discoverable(relative_path):
                 return [relative_path]
             return []
 
@@ -209,10 +238,6 @@ class FileSystem:
             seen: set[str] = set()
             for pattern in self.include_patterns:
                 for item in self.content_dir.glob(self._glob_pattern(pattern)):
-                    if not item.is_file():
-                        continue
-                    if any(part.startswith(".") for part in item.relative_to(self.content_dir).parts):
-                        continue
                     # POSIX-style separators regardless of host OS, matching
                     # the path contract exposed to MCP clients.
                     rel = item.relative_to(self.content_dir).as_posix()
@@ -221,14 +246,17 @@ class FileSystem:
                         prefix = relative_path.rstrip("/") + "/"
                         if not rel.startswith(prefix) and rel != relative_path:
                             continue
-                    seen.add(rel)
+                    if self.is_discoverable(rel):
+                        seen.add(rel)
             return sorted(seen)
 
         files = []
-        for item in full_path.rglob("*"):
-            if item.is_file() and not any(part.startswith(".") for part in item.parts):
-                rel_path = item.relative_to(self.content_dir)
-                files.append(rel_path.as_posix())
+        for parent, directories, names in full_path.walk():
+            directories[:] = [name for name in directories if not name.startswith(".")]
+            for name in names:
+                rel_path = (parent / name).relative_to(self.content_dir).as_posix()
+                if self.is_discoverable(rel_path):
+                    files.append(rel_path)
 
         return sorted(files)
 
@@ -259,24 +287,25 @@ class FileSystem:
             logger.error(f"Error reading file '{relative_path}': {e}")
             raise FileSystemError(f"Failed to read file: {e}")
 
-    def try_read_text(self, relative_path: str) -> str | None:
+    def try_read_text(self, relative_path: str, *, discoverable_only: bool = False) -> str | None:
         """Best-effort UTF-8 read for bulk-scan callers.
 
         Returns the file content on success, or None if the file does not
         exist, is not a file, is outside the content directory, or fails
         to decode as UTF-8. Decode/IO failures are logged at debug level
         only — this is intended for tools like find_content that walk
-        many files and expect occasional skips.
+        many files and expect occasional skips. When discoverable_only
+        is set, also enforce hidden-file and include-pattern filtering.
         """
         try:
-            full_path = self._resolve_path(relative_path)
-        except InvalidPathError:
-            return None
-        if not full_path.is_file():
-            return None
-        try:
+            full_path = (
+                self._discoverable_file_path(relative_path)
+                if discoverable_only else self._resolve_path(relative_path)
+            )
+            if full_path is None or not full_path.is_file():
+                return None
             return full_path.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError) as e:
+        except (InvalidPathError, UnicodeDecodeError, OSError) as e:
             logger.debug("try_read_text skipping '%s': %s", relative_path, e)
             return None
 
@@ -452,6 +481,15 @@ class FileSystem:
 
         if dst_full.exists():
             raise FileSystemError(f"Destination '{dest_path}' already exists")
+
+        # A rename moves even hidden entries omitted from content discovery.
+        # Protect nested repositories, including worktrees with a .git file.
+        def inspection_failed(error: OSError) -> None:
+            raise FileSystemError(f"Cannot inspect directory before move: {error}") from error
+
+        for _, directories, files in os.walk(src_full, onerror=inspection_failed):
+            if any(name.casefold() == ".git" for name in directories + files):
+                raise InvalidPathError("Cannot move a directory containing Git metadata")
 
         # Collect all files before the move (for resource notifications)
         src_rel = Path(source_path.rstrip("/"))

@@ -133,6 +133,97 @@ def test_invalid_path_outside_content_dir(temp_fs):
         temp_fs.read_file("../../../etc/passwd")
 
 
+@pytest.mark.parametrize("directory", [".git", "submodule/.git", "nested/.GIT"])
+def test_git_metadata_is_not_content(temp_fs, directory):
+    metadata = temp_fs.content_dir / directory
+    metadata.mkdir(parents=True)
+    config = metadata / "config"
+    config.write_text("fixture")
+    path = f"{directory}/config"
+    temp_fs.write_file(".stash/guide.md", "guide")
+
+    assert not temp_fs.file_exists(path)
+    assert temp_fs.try_read_text(path) is None
+    assert not temp_fs.is_discoverable(path)
+    for operation, args in [
+        (temp_fs.read_file, (path,)),
+        (temp_fs.read_bytes, (path,)),
+        (temp_fs.write_file, (path, "changed")),
+        (temp_fs.write_bytes, (path, b"changed")),
+        (temp_fs.delete_file, (path,)),
+        (temp_fs.list_files, (directory,)),
+        (temp_fs.list_all_files, (directory,)),
+        (temp_fs.create_directory, (f"{directory}/new",)),
+        (temp_fs.move_file, (path, "moved")),
+        (temp_fs.move_file, (".stash/guide.md", f"{directory}/new")),
+        (temp_fs.move_directory, (directory, "moved")),
+        (temp_fs.read_file, (f"{directory}/../guide.md",)),
+    ]:
+        with pytest.raises(InvalidPathError):
+            operation(*args)
+    assert config.read_text() == "fixture"
+    assert temp_fs.read_file(".stash/guide.md") == "guide"
+
+
+@pytest.mark.parametrize("patterns", [None, ["**"], ["**/*.md"]])
+def test_discovery_and_reads_confine_symlinks(tmp_path, patterns):
+    fs = FileSystem(tmp_path / "content", include_patterns=patterns)
+    git = fs.content_dir / "module" / ".git"
+    git.mkdir(parents=True)
+    (git / "note.md").write_text("fixture")
+    (fs.content_dir / "alias-dir").symlink_to(git, target_is_directory=True)
+    (fs.content_dir / "alias.md").symlink_to("alias-dir/note.md")
+    (tmp_path / "outside.md").write_text("outside")
+    (fs.content_dir / "external.md").symlink_to(tmp_path / "outside.md")
+    fs.write_file("public.md", "visible")
+    (fs.content_dir / "public-alias.md").symlink_to("public.md")
+
+    for name in ("alias.md", "alias-dir/note.md", "external.md"):
+        with pytest.raises(InvalidPathError):
+            fs.read_bytes(name)
+        with pytest.raises(InvalidPathError):
+            fs.write_file(name, "changed")
+        assert fs.try_read_text(name, discoverable_only=True) is None
+    assert fs.try_read_text("public-alias.md", discoverable_only=True) == "visible"
+    assert fs.list_all_files() == ["public-alias.md", "public.md"]
+    assert {"alias.md", "alias-dir", "external.md"}.isdisjoint(dict(fs.list_files()))
+    assert (git / "note.md").read_text() == "fixture"
+    assert (tmp_path / "outside.md").read_text() == "outside"
+
+
+@pytest.mark.parametrize("worktree_file", [True, False])
+def test_move_rejects_parent_of_nested_git_metadata(temp_fs, worktree_file):
+    metadata = temp_fs.content_dir / "group" / "nested" / ".git"
+    metadata.parent.mkdir(parents=True)
+    if worktree_file:
+        metadata.write_text("gitdir: fixture")
+    else:
+        metadata.mkdir()
+    with pytest.raises(InvalidPathError):
+        temp_fs.move_directory("group", "renamed")
+    assert metadata.exists()
+    assert not (temp_fs.content_dir / "renamed").exists()
+
+
+def test_discovery_checks_alias_target_against_patterns_and_hidden_files(tmp_path):
+    fs = FileSystem(tmp_path / ".data" / "content", include_patterns=["**/*.m[dt]"])
+    fs.write_file("draft.txt", "filtered")
+    fs.write_file(".stash/note.md", "hidden")
+    fs.write_file("public.md", "visible")
+    (fs.content_dir / "alias.md").symlink_to("draft.txt")
+    (fs.content_dir / "hidden.md").symlink_to(".stash/note.md")
+    for name in ("draft.txt", ".stash/note.md", "alias.md", "hidden.md"):
+        assert not fs.is_discoverable(name)
+        assert fs.try_read_text(name, discoverable_only=True) is None
+    assert fs.list_all_files() == ["public.md"]
+    assert fs.try_read_text(".stash/note.md") == "hidden"
+
+    # A trailing ** selects descendants, so a regular file bearing the
+    # directory's name must not pass an incremental search-index check.
+    descendants = FileSystem(fs.content_dir, include_patterns=["public.md/**"])
+    assert not descendants.is_discoverable("public.md")
+
+
 def test_create_directory(temp_fs):
     """Test creating a directory."""
     temp_fs.create_directory("subdir/nested")

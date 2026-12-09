@@ -3,14 +3,25 @@
 import sys
 import threading
 import types
+from unittest.mock import MagicMock
 
 import pytest
 
 import stash_mcp.config as _config_module
+from stash_mcp.events import add_listener, remove_listener
 
 FAKE_MINILM = "sentence-transformers/all-MiniLM-L6-v2"
 FAKE_BGE_SMALL = "BAAI/bge-small-en-v1.5"
 FAKE_RERANK_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2"
+
+
+@pytest.fixture
+def event_listener():
+    """Register and return a mock event listener, cleaning up after test."""
+    listener = MagicMock()
+    add_listener(listener)
+    yield listener
+    remove_listener(listener)
 
 
 @pytest.fixture

@@ -9,6 +9,7 @@ here?" for the UI and is the same data a document map needs.
 import logging
 import posixpath
 import re
+import stat
 import threading
 from dataclasses import dataclass, replace
 from html.parser import HTMLParser
@@ -18,7 +19,7 @@ from urllib.parse import unquote
 import markdown as md
 import yaml
 
-from .filesystem import FileSystem, FileSystemError
+from .filesystem import FileSystem, FileSystemError, InvalidPathError
 
 logger = logging.getLogger(__name__)
 
@@ -475,7 +476,6 @@ class LinkIndex:
         self._lock = threading.Lock()
 
     def _refresh(self) -> None:
-        content_dir = self._filesystem.content_dir
         documents: dict[str, _Document] = {}
         changed = False
         files = self._filesystem.list_all_files()
@@ -485,9 +485,9 @@ class LinkIndex:
                 continue
             cached = self._documents.get(path)
             try:
-                st = (content_dir / path).stat()
-            except FileNotFoundError:
-                continue  # deleted since it was listed: there is nothing to scan
+                st = self._filesystem._resolve_path(path).stat()
+            except (FileNotFoundError, InvalidPathError):
+                continue  # removed or no longer an allowed path since discovery
             except OSError as exc:
                 # Still there but not reachable right now. Dropping it would
                 # make its links vanish without a trace, so keep it as
@@ -582,6 +582,13 @@ class LinkIndex:
             self._refresh()
             return list(self._incoming.get(path, ()))
 
+    def _target_mode(self, target: str) -> int:
+        """Inspect a referenced target under the same path rules as content reads."""
+        try:
+            return self._filesystem._resolve_path(target).stat().st_mode
+        except (InvalidPathError, OSError):
+            return 0
+
     def outgoing(self, path: str) -> list[OutgoingLink]:
         """Return the files `path` references, sorted by path."""
         with self._lock:
@@ -589,11 +596,8 @@ class LinkIndex:
             doc = self._documents.get(path)
             if doc is None:
                 return []
-            content_dir = self._filesystem.content_dir
             return [
-                OutgoingLink(
-                    target, kind, target in self._files or (content_dir / target).exists()
-                )
+                OutgoingLink(target, kind, bool(self._target_mode(target)))
                 for target, kind in sorted(doc.links.items())
             ]
 
@@ -607,19 +611,24 @@ class LinkIndex:
                 for parent in PurePosixPath(path).parents
             }
             directories.discard(".")
-            # Folders with no visible files are not implied by any file path;
-            # find the ones something links to by looking on disk.
-            content_dir = self._filesystem.content_dir
+            # References can point to empty folders or files excluded by a
+            # discovery glob. Use the same target check as link inspection.
             unknown = {
                 target
                 for doc in self._documents.values()
                 for _, target in doc.references
                 if target not in self._files and target not in directories
             }
-            directories.update(t for t in unknown if (content_dir / t).is_dir())
+            referenced_files = set()
+            for target in unknown:
+                mode = self._target_mode(target)
+                if stat.S_ISDIR(mode):
+                    directories.add(target)
+                elif stat.S_ISREG(mode):
+                    referenced_files.add(target)
             return LinkSnapshot(
                 {source: doc.references for source, doc in self._documents.items()},
-                self._files,
+                self._files | referenced_files,
                 frozenset(directories),
                 frozenset(path for path, doc in self._documents.items() if not doc.scanned),
             )

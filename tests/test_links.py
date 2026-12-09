@@ -512,6 +512,25 @@ class TestLinkIndex:
         ]
         assert index.outgoing("img/logo.png") == []
 
+    def test_git_metadata_is_absent_from_link_checks(self, fs):
+        (fs.content_dir / ".git").mkdir()
+        (fs.content_dir / ".git" / "config").touch()
+        fs.write_file("index.md", "[folder](.git/) [config](.git/config)")
+        index = LinkIndex(fs)
+        assert all(not link.exists for link in index.outgoing("index.md"))
+        before = index.snapshot()
+        assert ".git" not in before.directories
+        assert ".git/config" not in before.files
+
+    def test_move_snapshot_includes_referenced_files_outside_discovery_glob(self, tmp_path):
+        fs = FileSystem(tmp_path, include_patterns=["*.md"])
+        fs.write_file("notes.md", "![photo](photo.png)")
+        fs.write_bytes("photo.png", b"fixture")
+        before = LinkIndex(fs).snapshot()
+        assert broken_by_moves(before, {"photo.png": "album/photo.png"}) == [
+            BrokenLink("notes.md", "photo.png", "album/photo.png")
+        ]
+
 
 class TestBrokenByMoves:
     def test_links_to_a_moved_file_are_reported(self, tmp_path):

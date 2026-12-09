@@ -76,18 +76,6 @@ Stash-MCP ships with a browser UI so humans can curate the same content their ag
 
 ## Quick Start
 
-### Claude Desktop Extension (one-click install)
-
-The fastest way to use Stash-MCP with Claude Desktop is the `.mcpb` Desktop Extension:
-
-1. Download `stash-mcp.mcpb` from the [latest release](https://github.com/dylanturn/Stash-MCP/releases/latest)
-2. Double-click the file — Claude Desktop opens the installer
-3. Set your **Content Directory** (the folder where your documents live)
-4. Optionally enable **Git Tracking** or **Semantic Search**
-5. Click **Install** — the Stash icon appears alongside tool calls in Claude
-
-> **Requirements:** [uv](https://docs.astral.sh/uv/getting-started/installation/) must be installed and on your PATH.
-
 ### Docker Compose (recommended for servers)
 
 ```bash
@@ -105,7 +93,7 @@ Endpoints:
 | `http://localhost:8000/api/...` | REST API |
 | `http://localhost:8000/api/health` | Health check |
 
-Your content is persisted in `./content`.
+The Compose examples publish port 8000 on the host’s loopback interface and store your content in `./content`. For remote clients, put an authenticated reverse proxy in front of the service.
 
 ### Local development
 
@@ -264,7 +252,7 @@ The rest of this section covers optional modes — read-only, git tracking, sync
 
 ### Read-only mode
 
-Set `STASH_READ_ONLY=true` to disable all write tools. The server then only exposes read resources and tools — agents can read and search content but cannot create, update, delete, or move files, and transaction tools are not registered.
+Set `STASH_READ_ONLY=true` to serve content for reading and search. The MCP server omits write and transaction tools. The REST API and web UI return HTTP 403 for requests to create, update, delete, or move content.
 
 Use read-only mode when serving reference documentation to agents without allowing modifications, or when exposing content from a shared volume that other processes own.
 
@@ -294,7 +282,9 @@ Set `STASH_GIT_SYNC_ENABLED=true` to have the server periodically pull from a re
 
 The server pulls from `STASH_GIT_SYNC_REMOTE`/`STASH_GIT_SYNC_BRANCH` every `STASH_GIT_SYNC_INTERVAL` seconds.
 
-**Authentication.** Provide `STASH_GIT_SYNC_TOKEN` for HTTPS token authentication. The token is injected via a local git credential helper at `.git/stash-credential-helper.sh` — no manual credential configuration is required.
+**Authentication.** Set `STASH_GIT_SYNC_TOKEN` in the server environment for HTTPS authentication. Stash supplies the token to Git when it contacts the configured repository. Keep the token available on restart.
+
+When upgrading a token-backed checkout, rotate the old token if untrusted clients could read from the service. On ordinary writable checkouts, Stash removes its old `.git/stash-credential-helper.sh` on startup. For a read-only mount or a linked Git worktree, remove the old Stash helper and its local Git configuration entry from the owning checkout if they remain.
 
 **Auto-clone on startup.** Set `STASH_GIT_SYNC_URL` to the HTTPS URL of the repository. When the content directory is empty, the server clones from that URL using `STASH_GIT_SYNC_BRANCH` and `STASH_GIT_SYNC_TOKEN`, then configures the remote as `STASH_GIT_SYNC_REMOTE`. `STASH_GIT_TRACKING` is auto-enabled after a successful clone, so you don't need to set it explicitly.
 

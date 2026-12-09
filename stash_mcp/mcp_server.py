@@ -538,7 +538,12 @@ def _link_check_fields(checked: tuple[list[BrokenLink], list[str]] | None) -> di
 
 
 def create_mcp_server(
-    filesystem: FileSystem, search_engine=None, git_backend=None, link_index=None
+    filesystem: FileSystem,
+    search_engine=None,
+    git_backend=None,
+    link_index=None,
+    *,
+    emit_event=emit,
 ) -> FastMCP:
     """Create and configure the FastMCP server.
 
@@ -766,7 +771,7 @@ def create_mcp_server(
             filesystem.write_file(path, content)
             if _register_resource(path):
                 await ctx.send_resource_list_changed()
-            emit(CONTENT_CREATED, path)
+            emit_event(CONTENT_CREATED, path)
             logger.info(f"Created: {path}")
             return f"Created: {path}"
 
@@ -854,12 +859,12 @@ def create_mcp_server(
             if exists:
                 if _is_resource_file(path):
                     await ctx.session.send_resource_updated(uri=AnyUrl(f"stash://{path}"))
-                emit(CONTENT_UPDATED, path)
+                emit_event(CONTENT_UPDATED, path)
                 logger.info(f"Uploaded (replaced): {path} ({len(data)} bytes)")
             else:
                 if _register_resource(path):
                     await ctx.send_resource_list_changed()
-                emit(CONTENT_CREATED, path)
+                emit_event(CONTENT_CREATED, path)
                 logger.info(f"Uploaded: {path} ({len(data)} bytes)")
             return {
                 "path": path,
@@ -914,7 +919,7 @@ def create_mcp_server(
             if _is_resource_file(path):
                 uri = AnyUrl(f"stash://{path}")
                 await ctx.session.send_resource_updated(uri=uri)
-            emit(CONTENT_UPDATED, path)
+            emit_event(CONTENT_UPDATED, path)
             logger.info(f"Updated: {path}")
             return f"Updated: {path}"
 
@@ -963,7 +968,7 @@ def create_mcp_server(
             if _is_resource_file(file_path):
                 uri = AnyUrl(f"stash://{file_path}")
                 await ctx.session.send_resource_updated(uri=uri)
-            emit(CONTENT_UPDATED, file_path)
+            emit_event(CONTENT_UPDATED, file_path)
             logger.info(f"Edited: {file_path}")
             new_sha = hashlib.sha256(new_content.encode("utf-8")).hexdigest()
             return {"path": file_path, "result": "ok", "new_sha": new_sha}
@@ -1034,7 +1039,7 @@ def create_mcp_server(
                 if _is_resource_file(op.file_path):
                     uri = AnyUrl(f"stash://{op.file_path}")
                     await ctx.session.send_resource_updated(uri=uri)
-                emit(CONTENT_UPDATED, op.file_path)
+                emit_event(CONTENT_UPDATED, op.file_path)
                 logger.info(f"Edited: {op.file_path}")
                 new_sha = hashlib.sha256(new_contents[op.file_path].encode("utf-8")).hexdigest()
                 results.append({"path": op.file_path, "result": "ok", "new_sha": new_sha})
@@ -1097,7 +1102,7 @@ def create_mcp_server(
             filesystem.delete_file(path)
             if _unregister_resource(path):
                 await ctx.send_resource_list_changed()
-            emit(CONTENT_DELETED, path)
+            emit_event(CONTENT_DELETED, path)
             logger.info(f"Deleted: {path}")
             message = f"Deleted: {path}"
             def _references() -> tuple[list, list[str]]:
@@ -1620,7 +1625,7 @@ def create_mcp_server(
             dest_is_resource = _register_resource(dest_path)
             if source_was_resource or dest_is_resource:
                 await ctx.send_resource_list_changed()
-            emit(CONTENT_MOVED, dest_path, source_path=source_path)
+            emit_event(CONTENT_MOVED, dest_path, source_path=source_path)
             logger.info(f"Moved: {source_path} -> {dest_path}")
             message = f"Moved: {source_path} -> {dest_path}"
             checked = _links_broken_by(links_before, {source_path: dest_path})
@@ -1686,7 +1691,7 @@ def create_mcp_server(
                     resources_changed = True
                 if _register_resource(new_path):
                     resources_changed = True
-                emit(CONTENT_MOVED, new_path, source_path=old_path)
+                emit_event(CONTENT_MOVED, new_path, source_path=old_path)
 
             if resources_changed:
                 await ctx.send_resource_list_changed()
@@ -1789,7 +1794,7 @@ def create_mcp_server(
                     resources_changed = True
                 if _register_resource(m.dest_path):
                     resources_changed = True
-                emit(CONTENT_MOVED, m.dest_path, source_path=m.source_path)
+                emit_event(CONTENT_MOVED, m.dest_path, source_path=m.source_path)
                 logger.info(f"Moved: {m.source_path} -> {m.dest_path}")
                 results.append({
                     "source": m.source_path,
