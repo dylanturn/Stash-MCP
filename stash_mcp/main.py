@@ -12,7 +12,8 @@ from fastapi.staticfiles import StaticFiles
 from filelock import Timeout
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from .api import create_api
+from .api import add_bearer_cors, create_api
+from .api_keys import APIKeySettings, APIKeyStore
 from .config import Config
 from .events import CONTENT_CREATED, CONTENT_DELETED, CONTENT_UPDATED, ContentEvents
 from .filesystem import FileSystem
@@ -277,15 +278,27 @@ async def git_session(git_backend, emit_event, transaction_manager):
 def create_app():
     """Create and configure the FastAPI application."""
     oauth = OAuthSettings.from_env()
-    app = _build_app(oauth)
+    keys = APIKeySettings.from_env(Config.CONTENT_DIR)
+    key_store = APIKeyStore(keys) if keys is not None else None
+    app = _build_app(oauth, api_keys_enabled=key_store is not None)
     if oauth is not None:
         from .oauth_http import install_oauth
 
-        install_oauth(app, oauth, read_only=Config.READ_ONLY, allowed_origins=Config.ALLOWED_ORIGINS)
+        install_oauth(
+            app, oauth, read_only=Config.READ_ONLY, allowed_origins=Config.ALLOWED_ORIGINS,
+            key_store=key_store,
+        )
+    elif key_store is not None:
+        from .api_keys_http import MCPKeyAuth, MCPKeyOnlyMiddleware
+
+        app.add_middleware(
+            MCPKeyOnlyMiddleware, keys=MCPKeyAuth(key_store, read_only=Config.READ_ONLY)
+        )
+        add_bearer_cors(app, Config.ALLOWED_ORIGINS)
     return app
 
 
-def _build_app(oauth: OAuthSettings | None):
+def _build_app(oauth: OAuthSettings | None, *, api_keys_enabled: bool = False):
     _maybe_clone_repo()
     Config.ensure_content_dir()
     filesystem = FileSystem(Config.CONTENT_DIR, include_patterns=Config.CONTENT_PATHS)
@@ -386,16 +399,20 @@ def _build_app(oauth: OAuthSettings | None):
                 get_metrics().record_server_event("shutdown")
                 get_metrics().close()
 
+    mcp_only = api_keys_enabled and oauth is None
     app = create_api(
         filesystem, lifespan=_combined_lifespan, search_engine=search_engine,
         emit_event=on_content_changed, public_origin=oauth.public_base_url if oauth else None,
+        mcp_only=mcp_only,
     )
-    ui_router = create_ui_router(
-        filesystem, search_engine=search_engine, read_only=Config.READ_ONLY,
-        git_backend=git_backend, link_index=link_index, emit_event=on_content_changed,
-        oauth_enabled=oauth is not None,
-    )
-    app.include_router(ui_router)
+    app.state.mcp_only = mcp_only
+    if not mcp_only:
+        ui_router = create_ui_router(
+            filesystem, search_engine=search_engine, read_only=Config.READ_ONLY,
+            git_backend=git_backend, link_index=link_index, emit_event=on_content_changed,
+            oauth_enabled=oauth is not None, api_keys_enabled=api_keys_enabled,
+        )
+        app.include_router(ui_router)
 
     # Serve vendored static assets (highlight.js, mermaid.js, etc.)
     static_dir = Path(__file__).parent / "static"
@@ -429,7 +446,11 @@ def _build_app(oauth: OAuthSettings | None):
             # REST and UI writes go straight to the served checkout. Serialize
             # these with the Git checkout update, including across processes.
             path = request.url.path
-            if not path.startswith(("/api/", "/ui/")) or path == "/api/health":
+            if (
+                not path.startswith(("/api/", "/ui/"))
+                or path in {"/api/health", "/ui/api-keys"}
+                or path.startswith("/ui/api-keys/")
+            ):
                 return await call_next(request)
             if request.method in {"GET", "HEAD"}:
                 # These handlers finish rendering or reading the file before
@@ -493,7 +514,8 @@ def main():
     logger.info(f"Server running at http://{Config.HOST}:{Config.PORT}")
     if app.docs_url:
         logger.info(f"API docs at http://{Config.HOST}:{Config.PORT}{app.docs_url}")
-    logger.info(f"UI at http://{Config.HOST}:{Config.PORT}/ui")
+    if not app.state.mcp_only:
+        logger.info(f"UI at http://{Config.HOST}:{Config.PORT}/ui")
     transport_label = "Stateless HTTP" if Config.READ_ONLY else "Streamable HTTP"
     logger.info(f"MCP ({transport_label}) at http://{Config.HOST}:{Config.PORT}/mcp")
     if Config.READ_ONLY:

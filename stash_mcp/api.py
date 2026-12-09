@@ -69,9 +69,20 @@ class TreeNode(BaseModel):
     children: list["TreeNode"] | None = None
 
 
+def add_bearer_cors(app: FastAPI, origins: tuple[str, ...]) -> None:
+    """Expose authentication challenges and handle preflights before bearer validation."""
+    if origins:
+        app.add_middleware(
+            CORSMiddleware, allow_origins=list(origins),
+            allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+            allow_headers=["*"],
+            expose_headers=["WWW-Authenticate", "Mcp-Session-Id", "MCP-Protocol-Version"],
+        )
+
+
 def create_api(
     filesystem: FileSystem, lifespan=None, search_engine=None, *, emit_event=emit,
-    public_origin: str | None = None,
+    public_origin: str | None = None, mcp_only: bool = False,
 ) -> FastAPI:
     """Create FastAPI application.
 
@@ -90,12 +101,13 @@ def create_api(
         lifespan=lifespan,
         # The default interactive documentation loads third-party JavaScript.
         # Keep the schema available to authenticated clients on the protected origin.
-        docs_url=None if public_origin else "/docs",
-        redoc_url=None if public_origin else "/redoc",
+        docs_url=None if public_origin or mcp_only else "/docs",
+        redoc_url=None if public_origin or mcp_only else "/redoc",
+        openapi_url=None if mcp_only else "/openapi.json",
     )
 
     trusted_origins = Config.ALLOWED_ORIGINS
-    if trusted_origins and not public_origin:
+    if trusted_origins and not public_origin and not mcp_only:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(trusted_origins),

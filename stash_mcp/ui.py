@@ -1044,6 +1044,10 @@ padding:0 20px;height:70px;background:#272738;border-bottom:1px solid #313244;fl
 .top-bar-left{display:flex;align-items:center}
 .app-wordmark{display:block}
 .top-bar-right{display:flex;align-items:center;gap:4px}
+@media(max-width:620px){
+.top-bar:has(.keys-link){padding:0 8px}
+.top-bar:has(.keys-link) .app-wordmark{width:clamp(85px,27vw,150px)}
+}
 .layout{display:flex;flex:1;overflow:hidden}
 .sidebar{width:250px;min-width:0;background:#272738;border-right:1px solid #313244;
 overflow-y:auto;padding:12px;flex-shrink:0;display:flex;flex-direction:column;
@@ -1218,6 +1222,15 @@ border-bottom:1px solid #313244;font-weight:500}
 .file-table .name a,.file-table .dir a{display:inline-flex;align-items:center;gap:6px}
 .file-table .name a{color:#94e2d5}
 .file-table .dir a{color:#cdd6f4}
+.key-manager{width:100%;max-width:840px;margin:0 auto;overflow-wrap:anywhere}
+.key-manager h1{margin:0 0 8px}.key-manager h2{font-size:19px;margin:0 0 12px}
+.key-manager section{margin:26px 0}.key-form{display:flex;flex-wrap:wrap;gap:12px;
+align-items:flex-end}.key-form label{display:grid;gap:5px;font-size:14px}
+.key-form label:first-of-type{flex:1;min-width:160px}.key-form .path-input{margin:0}
+.key-items{list-style:none;display:grid;gap:10px;padding:0}.key-row{display:flex;
+justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+.key-row summary{color:#f38ba8;cursor:pointer}.key-row details form{margin-top:8px}
+.key-secret{user-select:all;font-family:monospace;white-space:pre-wrap}
 .activity-header{margin-bottom:22px}.activity-kicker{font-size:12px;text-transform:uppercase;
 letter-spacing:.09em;color:#94e2d5;margin-bottom:6px}.activity-subtitle{color:#7f849c;margin-top:7px}
 .activity-feed{display:flex;flex-direction:column;gap:12px}.change-card{background:#272738;
@@ -1736,6 +1749,8 @@ def _page(
     folder_path: str | None = None,
     *,
     oauth_enabled: bool = False,
+    api_keys_enabled: bool = False,
+    interactive: bool = True,
 ) -> str:
     """Wrap content in the three-panel layout."""
     right_panel = f'<aside class="right-panel">{right}</aside>' if right else ""
@@ -1781,10 +1796,11 @@ def _page(
         )
 
     toolbar_right_items = ""
-    toolbar_right_items += (
-        f'<button class="panel-toggle" onclick="toggleSidebar()" '
-        f'title="Toggle sidebar">{_icon("panel-left")}</button>'
-    )
+    if sidebar and interactive:
+        toolbar_right_items += (
+            f'<button class="panel-toggle" onclick="toggleSidebar()" '
+            f'title="Toggle sidebar">{_icon("panel-left")}</button>'
+        )
     if right:
         toolbar_right_items += (
             f'<button class="panel-toggle" onclick="toggleRight()" '
@@ -1792,19 +1808,31 @@ def _page(
         )
 
     if oauth_enabled:
+        if api_keys_enabled:
+            toolbar_right_items += (
+                '<a class="btn-activity keys-link" href="/ui/api-keys">MCP API keys</a>'
+            )
         toolbar_right_items += '<a class="btn-activity" href="/auth/logout">Sign out</a>'
 
+    document_assets = ""
+    if interactive:
+        document_assets = (
+            f'<script src="{_static_url("vendor/document-previews.js")}"></script>'
+            f'<link rel="stylesheet" href="{_static_url("vendor/github-dark.min.css")}">'
+            f'<script src="{_static_url("vendor/highlight.min.js")}"></script>'
+            f'<script src="{_static_url("vendor/languages/terraform.min.js")}"></script>'
+            f'<script src="{_static_url("vendor/stash-gantt.js")}"></script>'
+        )
+    sidebar_panel = f'<nav class="sidebar">{sidebar}</nav>' if sidebar else ""
+    scripts = f"<script>{_JS}</script>" if interactive else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8"><script src="{_static_url("vendor/document-previews.js")}"></script>
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)} – Stash-MCP</title>
 <style>{_CSS}</style>
-<link rel="stylesheet" href="{_static_url("vendor/github-dark.min.css")}">
-<script src="{_static_url("vendor/highlight.min.js")}"></script>
-<script src="{_static_url("vendor/languages/terraform.min.js")}"></script>
-<script src="{_static_url("vendor/stash-gantt.js")}"></script>
+{document_assets}
 </head>
 <body>
 <div class="app">
@@ -1815,7 +1843,7 @@ def _page(
 <div class="top-bar-right">{toolbar_right_items}</div>
 </header>
 <div class="layout">
-<nav class="sidebar">{sidebar}</nav>
+{sidebar_panel}
 <div class="center">
 {mode_tabs}
 <div class="center-content"><div class="center-inner">{center}</div></div>
@@ -1823,7 +1851,7 @@ def _page(
 {right_panel}
 </div>
 </div>
-<script>{_JS}</script>
+{scripts}
 </body></html>"""
 
 
@@ -2009,6 +2037,7 @@ def create_ui_router(
     *,
     emit_event=emit,
     oauth_enabled: bool = False,
+    api_keys_enabled: bool = False,
 ) -> APIRouter:
     """Create UI router with content browser & editor.
 
@@ -2022,6 +2051,7 @@ def create_ui_router(
         link_index: Optional LinkIndex shared with the MCP server; one is
             created when omitted.
         oauth_enabled: Show the sign-out link in the shared toolbar.
+        api_keys_enabled: Show personal key management when OAuth is also enabled.
 
     Returns:
         FastAPI router for UI
@@ -2030,7 +2060,9 @@ def create_ui_router(
     if link_index is None:
         link_index = LinkIndex(filesystem)
     router = APIRouter()
-    render_page = functools.partial(_page, oauth_enabled=oauth_enabled)
+    render_page = functools.partial(
+        _page, oauth_enabled=oauth_enabled, api_keys_enabled=api_keys_enabled
+    )
 
     @router.get("/ui/mermaid-preview", response_class=HTMLResponse)
     async def mermaid_preview():

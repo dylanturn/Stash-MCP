@@ -6,6 +6,7 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./content:/data/content
+      - stash-mcp-keys:/data/.stash-mcp-keys
       - stash-models:/data/models
       - stash-index:/data/.stash-index
     environment:
@@ -14,6 +15,9 @@ services:
       - STASH_PORT=8000
       - FORWARDED_ALLOW_IPS
       - STASH_ALLOWED_ORIGINS
+      - STASH_MCP_API_KEYS_ENABLED
+      - STASH_MCP_API_KEYS_DIR
+      - STASH_READ_ONLY
       - STASH_OAUTH_ENABLED
       - STASH_OAUTH_ISSUER
       - STASH_OAUTH_PUBLIC_BASE_URL
@@ -38,5 +42,6 @@ services:
       # - STASH_SEARCH_RERANK_ENABLED=true
     restart: unless-stopped
 volumes:
+  stash-mcp-keys:
   stash-models:
   stash-index:

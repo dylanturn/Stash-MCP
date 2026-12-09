@@ -41,6 +41,7 @@ dependencies = [
 [project.scripts]
 stash-mcp = "stash_mcp.main:main"
 stash-mcp-stdio = "stash_mcp.server:run"
+stash-mcp-keys = "stash_mcp.api_keys_cli:main"
 
 [project.optional-dependencies]
 dev = [
@@ -94,9 +95,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["stash_mcp"]
-
-[tool.hatch.build.targets.wheel.force-include]
-"stash_mcp/static" = "stash_mcp/static"
 
 [tool.ruff]
 line-length = 100

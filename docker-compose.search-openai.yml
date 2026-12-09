@@ -10,6 +10,7 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - ./content:/data/content
+      - stash-mcp-keys:/data/.stash-mcp-keys
       - ./stash-index:/data/stash-index
     environment:
       - STASH_CONTENT_ROOT=/data/content
@@ -17,6 +18,9 @@ services:
       - STASH_PORT=8000
       - FORWARDED_ALLOW_IPS
       - STASH_ALLOWED_ORIGINS
+      - STASH_MCP_API_KEYS_ENABLED
+      - STASH_MCP_API_KEYS_DIR
+      - STASH_READ_ONLY
       - STASH_OAUTH_ENABLED
       - STASH_OAUTH_ISSUER
       - STASH_OAUTH_PUBLIC_BASE_URL
@@ -31,3 +35,6 @@ services:
       - STASH_SEARCH_EMBEDDER_MODEL=openai:text-embedding-3-large
       - OPENAI_API_KEY=${OPENAI_API_KEY}
     restart: unless-stopped
+
+volumes:
+  stash-mcp-keys:
