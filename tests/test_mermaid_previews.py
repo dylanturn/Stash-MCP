@@ -81,3 +81,12 @@ def test_frame_policy_authorizes_only_local_renderer_scripts(preview_client):
     assert sha256(bundle.content).hexdigest() == (
         "9b5293fd4b93ee841010d1089147c585d2a29a7f9605070d2a0d8d3c32f90820"
     )
+
+
+def test_diagram_viewport_is_keyboard_reachable(preview_client):
+    doc = BeautifulSoup(preview_client.get("/ui/mermaid-preview").text, "html.parser")
+    viewport = doc.select_one("#viewport")
+    assert viewport["tabindex"] == "0"
+    assert "Arrow keys pan" in viewport["aria-label"]
+    script = preview_client.get("/static/mermaid-preview.js").text
+    assert 'viewport.addEventListener("keydown"' in script

@@ -24,13 +24,37 @@ function enablePanZoom(viewport, diagram) {
     zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, factor);
   }
 
-  document.getElementById("zoom-in").onclick = () => zoomFromCentre(1.25);
-  document.getElementById("zoom-out").onclick = () => zoomFromCentre(0.8);
-  document.getElementById("reset").onclick = () => {
+  function reset() {
     scale = 1;
     x = y = 0;
     draw();
-  };
+  }
+
+  document.getElementById("zoom-in").onclick = () => zoomFromCentre(1.25);
+  document.getElementById("zoom-out").onclick = () => zoomFromCentre(0.8);
+  document.getElementById("reset").onclick = reset;
+
+  // Keyboard users reach content clipped by zoom through the focusable viewport.
+  const PAN = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+  viewport.addEventListener("keydown", event => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const step = event.shiftKey ? 160 : 40;
+    if (event.key in PAN) {
+      const [dx, dy] = PAN[event.key];
+      x += dx * step;
+      y += dy * step;
+      draw();
+    } else if (event.key === "+" || event.key === "=") {
+      zoomFromCentre(1.25);
+    } else if (event.key === "-" || event.key === "_") {
+      zoomFromCentre(0.8);
+    } else if (event.key === "0") {
+      reset();
+    } else {
+      return;
+    }
+    event.preventDefault();
+  });
 
   viewport.addEventListener("wheel", event => {
     if (event.ctrlKey) {

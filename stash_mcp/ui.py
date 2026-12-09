@@ -2089,6 +2089,7 @@ def create_ui_router(
 *{{box-sizing:border-box}}html,body{{height:100%;margin:0}}
 body{{background:#181825;color:#cdd6f4;font:14px system-ui,sans-serif}}
 #viewport{{height:100%;overflow:hidden;touch-action:none;cursor:grab}}
+#viewport:focus-visible{{outline:2px solid #94e2d5;outline-offset:-2px}}
 #diagram{{height:100%;display:grid;place-items:center;padding:16px;transform-origin:0 0}}
 #diagram svg{{display:block;max-width:100%;max-height:100%}}
 nav{{position:absolute;right:8px;top:8px;display:flex;gap:3px}}
@@ -2101,7 +2102,9 @@ button:focus-visible{{outline:2px solid #94e2d5}}
 <script defer nonce="{nonce}" src="{_static_url("vendor/mermaid.min.js")}"></script>
 <script defer nonce="{nonce}" src="{_static_url("mermaid-preview.js")}"></script>
 </head><body><p id="feedback" role="status">Loading diagram…</p>
-<div id="viewport" hidden><div id="diagram"></div></div>
+<div id="viewport" tabindex="0" role="application"
+aria-label="Diagram. Arrow keys pan, plus and minus zoom, 0 resets." hidden>
+<div id="diagram"></div></div>
 <nav aria-label="Diagram controls" hidden>
 <button id="zoom-out" aria-label="Zoom out">−</button>
 <button id="zoom-in" aria-label="Zoom in">+</button>
