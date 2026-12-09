@@ -19,6 +19,7 @@ from .filesystem import FileSystem
 from .links import LinkIndex
 from .mcp_server import create_mcp_server
 from .metrics import get_metrics, init_metrics
+from .oauth_settings import OAuthSettings
 from .ui import create_ui_router
 
 # Configure logging
@@ -275,6 +276,16 @@ async def git_session(git_backend, emit_event, transaction_manager):
 
 def create_app():
     """Create and configure the FastAPI application."""
+    oauth = OAuthSettings.from_env()
+    app = _build_app(oauth)
+    if oauth is not None:
+        from .oauth_http import install_oauth
+
+        install_oauth(app, oauth, read_only=Config.READ_ONLY, allowed_origins=Config.ALLOWED_ORIGINS)
+    return app
+
+
+def _build_app(oauth: OAuthSettings | None):
     _maybe_clone_repo()
     Config.ensure_content_dir()
     filesystem = FileSystem(Config.CONTENT_DIR, include_patterns=Config.CONTENT_PATHS)
@@ -377,11 +388,12 @@ def create_app():
 
     app = create_api(
         filesystem, lifespan=_combined_lifespan, search_engine=search_engine,
-        emit_event=on_content_changed,
+        emit_event=on_content_changed, public_origin=oauth.public_base_url if oauth else None,
     )
     ui_router = create_ui_router(
         filesystem, search_engine=search_engine, read_only=Config.READ_ONLY,
         git_backend=git_backend, link_index=link_index, emit_event=on_content_changed,
+        oauth_enabled=oauth is not None,
     )
     app.include_router(ui_router)
 
@@ -479,7 +491,8 @@ def main():
     app = create_app()
 
     logger.info(f"Server running at http://{Config.HOST}:{Config.PORT}")
-    logger.info(f"API docs at http://{Config.HOST}:{Config.PORT}/docs")
+    if app.docs_url:
+        logger.info(f"API docs at http://{Config.HOST}:{Config.PORT}{app.docs_url}")
     logger.info(f"UI at http://{Config.HOST}:{Config.PORT}/ui")
     transport_label = "Stateless HTTP" if Config.READ_ONLY else "Streamable HTTP"
     logger.info(f"MCP ({transport_label}) at http://{Config.HOST}:{Config.PORT}/mcp")

@@ -12,6 +12,17 @@ services:
       - STASH_CONTENT_ROOT=/data/content
       - STASH_HOST=0.0.0.0
       - STASH_PORT=8000
+      - FORWARDED_ALLOW_IPS
+      - STASH_ALLOWED_ORIGINS
+      - STASH_OAUTH_ENABLED
+      - STASH_OAUTH_ISSUER
+      - STASH_OAUTH_PUBLIC_BASE_URL
+      - STASH_OAUTH_CLIENT_ID
+      - STASH_OAUTH_CLIENT_SECRET
+      - STASH_OAUTH_TOKEN_AUTH_METHOD
+      - STASH_OAUTH_SESSION_SECRET
+      - STASH_OAUTH_AUDIENCE
+      - STASH_OAUTH_SCOPES
       - STASH_SEARCH_ENABLED=true
       # Local embeddings on ONNX Runtime (fastembed) — the default image, no torch.
       # Other local options:

@@ -254,6 +254,40 @@ Core environment variables:
 
 The rest of this section covers optional modes — read-only, git tracking, sync, transactions, search, and metrics — and the full env var reference.
 
+### Optional OAuth for HTTP clients
+
+Set `STASH_OAUTH_ENABLED=true` to require authentication for the HTTP MCP endpoint, REST API and browser UI. OAuth defaults to off. The standalone stdio transport uses the permissions of the process that launches it.
+
+**Configure the identity provider**
+
+1. Register a confidential web client with the exact HTTPS callback `https://stash.example.org/auth/callback`. Enable OIDC authorization code flow with S256 PKCE, RS256 ID tokens and either `client_secret_basic` or `client_secret_post`. If the provider advertises both token endpoint authentication methods, set `STASH_OAUTH_TOKEN_AUTH_METHOD` to the method registered for the web client. Restrict application access to the users or groups who should have access to this content store.
+2. Register a protected API resource for `https://stash.example.org/mcp`. Configure the provider to issue RS256 JWT access tokens for this resource and publish its signing keys through OIDC discovery. Stash checks the issuer, intended audience, subject, expiration and any required scopes. Providers that issue opaque access tokens need a JWT access-token profile for this API.
+3. Configure MCP clients separately from the confidential web client. Register the native client's redirect URI and enable S256 PKCE, or use the provider's supported client registration mechanism. A provider without dynamic client registration requires a pre-registered client ID in the MCP client. The browser client secret belongs only on the Stash server.
+
+**Configure Stash and the proxy**
+
+Place the following settings in the service environment or a private Compose `.env` file alongside the chosen Compose configuration. Generate the session secret once with `openssl rand -hex 32`. Store it in your secret manager and share it across replicas. Rotating it signs out browser sessions, invalidates pending login attempts and requires stateful MCP clients to initialize a new session.
+
+```dotenv
+STASH_OAUTH_ENABLED=true
+STASH_OAUTH_ISSUER=https://identity.example.org/realms/team
+STASH_OAUTH_PUBLIC_BASE_URL=https://stash.example.org
+STASH_OAUTH_CLIENT_ID=stash-web
+STASH_OAUTH_CLIENT_SECRET=<confidential-web-client-secret>
+STASH_OAUTH_SESSION_SECRET=<generated-session-secret>
+```
+
+The public base URL is the HTTPS origin where Stash serves `/ui`, `/api` and `/mcp`. The issuer must match the provider's discovery document exactly, including any tenant path and trailing slash. Terminate TLS at a reverse proxy, preserve the canonical `Host`, and forward the original HTTPS scheme. Configure Uvicorn's `FORWARDED_ALLOW_IPS` with the trusted proxy peer address if it connects from outside loopback. Forward `Authorization` and `Mcp-Session-Id` on MCP requests. Recreate the container after changing the environment, for example with `docker compose up -d`.
+
+MCP clients discover the canonical resource URL `<public base URL>/mcp` and send it as the OAuth resource indicator. If the provider puts an internal API identifier such as `api://stash` in the token's `aud`, map the canonical resource to that API at the provider and set `STASH_OAUTH_AUDIENCE=api://stash`. The API audience must be distinct from the browser client ID. Acceptable access tokens use an access-token type (`at+jwt` or `token_use=access`), or a JWT with a `scope` or `scp` claim. Configure `STASH_OAUTH_SCOPES` with space-separated scopes, such as `stash.access`, to require all of them on API tokens. Grant the configured scopes to both the web client and the MCP client. The web client sends the canonical resource indicator with the authorization and token requests when scopes are configured. These scopes apply to the whole protected resource. Use `STASH_READ_ONLY=true` to disable writes for all clients.
+
+**Connect and verify**
+
+- Open `https://stash.example.org/ui` and sign in. Stash issues a secure, HTTP-only browser cookie that expires within one hour or when the ID token expires, whichever comes first. The UI's sign-out action clears the local browser session. The identity provider manages its own single sign-on session.
+- Point an OAuth-capable MCP client at `https://stash.example.org/mcp`. The initial unauthenticated request returns HTTP 401 with a `WWW-Authenticate` challenge. The public discovery document is `https://stash.example.org/.well-known/oauth-protected-resource/mcp`. REST clients send an API access token in the `Authorization: Bearer` header.
+- For a browser-based bearer client on another origin, add its exact HTTPS origin to `STASH_ALLOWED_ORIGINS`. Cookie-backed UI and REST requests use the canonical Stash origin.
+- Health probes can use `/api/health` without credentials. The Mermaid renderer shell and its two bundled scripts are also public and contain no stored documents. OpenAPI JSON requires authentication. The optional-auth deployment disables the framework's externally hosted interactive Swagger and ReDoc pages.
+
 ### Read-only mode
 
 Set `STASH_READ_ONLY=true` to serve content for reading and search. The MCP server omits write and transaction tools. The REST API and web UI return HTTP 403 for requests to create, update, delete, or move content.
@@ -547,6 +581,15 @@ What is collected:
 | `STASH_CONTENT_ROOT` | `/data/content` | Content directory path |
 | `STASH_HOST` | `0.0.0.0` | Server host |
 | `STASH_PORT` | `8000` | Server port |
+| `STASH_OAUTH_ENABLED` | `false` | Enable HTTP OAuth/OIDC. Use `true` or `false`. |
+| `STASH_OAUTH_ISSUER` | — | Exact HTTPS OpenID Provider issuer, required when enabled. |
+| `STASH_OAUTH_PUBLIC_BASE_URL` | — | Public HTTPS Stash origin, required when enabled. |
+| `STASH_OAUTH_CLIENT_ID` | — | Confidential browser client ID, required when enabled. |
+| `STASH_OAUTH_CLIENT_SECRET` | — | Confidential browser client secret, required when enabled. |
+| `STASH_OAUTH_TOKEN_AUTH_METHOD` | Provider discovery | Optional token endpoint authentication method for the browser client, either `client_secret_basic` or `client_secret_post`. |
+| `STASH_OAUTH_SESSION_SECRET` | — | Random secret of at least 32 bytes, shared by all replicas and required when enabled. |
+| `STASH_OAUTH_AUDIENCE` | `<public base URL>/mcp` | Expected API access-token audience. |
+| `STASH_OAUTH_SCOPES` | empty | Space-separated OAuth scopes requested at browser login and required on API access tokens. |
 | `STASH_ALLOWED_ORIGINS` | empty | Extra browser clients allowed to access Stash, as comma-separated exact origins such as `https://editor.example.org`. Same-origin UI and native MCP clients work by default. |
 | `STASH_LOG_LEVEL` | `info` | Logging level |
 | `STASH_READ_ONLY` | `false` | Disable all write tools |

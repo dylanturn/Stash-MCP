@@ -70,7 +70,8 @@ class TreeNode(BaseModel):
 
 
 def create_api(
-    filesystem: FileSystem, lifespan=None, search_engine=None, *, emit_event=emit
+    filesystem: FileSystem, lifespan=None, search_engine=None, *, emit_event=emit,
+    public_origin: str | None = None,
 ) -> FastAPI:
     """Create FastAPI application.
 
@@ -87,10 +88,14 @@ def create_api(
         description="REST API for Stash content management",
         version=Config.SERVER_VERSION,
         lifespan=lifespan,
+        # The default interactive documentation loads third-party JavaScript.
+        # Keep the schema available to authenticated clients on the protected origin.
+        docs_url=None if public_origin else "/docs",
+        redoc_url=None if public_origin else "/redoc",
     )
 
     trusted_origins = Config.ALLOWED_ORIGINS
-    if trusted_origins:
+    if trusted_origins and not public_origin:
         app.add_middleware(
             CORSMiddleware,
             allow_origins=list(trusted_origins),
@@ -106,7 +111,7 @@ def create_api(
         # reach a mutating handler without an OPTIONS preflight.
         origins = request.headers.getlist("origin")
         if origins:
-            same_origin = f"{request.url.scheme}://{request.url.netloc}"
+            same_origin = public_origin or f"{request.url.scheme}://{request.url.netloc}"
             # The opaque diagram frame loads two public, packaged scripts.
             diagram_asset = (
                 origins == ["null"] and request.method in {"GET", "HEAD"}
