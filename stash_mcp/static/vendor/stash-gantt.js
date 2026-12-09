@@ -21,20 +21,20 @@ var BAR_COLORS=[C.teal,C.blue,C.mauve,C.peach,C.green,C.pink,C.sky,C.lavender,C.
 
 /* ── date helpers ── */
 function parseDate(s){
-  if(s instanceof Date) return s;
-  var d=new Date(s);
+  if(!s) throw new Error('Each task needs a start date');
+  var d=new Date(String(s).trim());
   if(isNaN(d.getTime())) throw new Error('Invalid date: '+s);
   return d;
 }
-function addDays(d,n){var r=new Date(d);r.setDate(r.getDate()+n);return r;}
+function addDays(d,n){var r=new Date(d);r.setUTCDate(r.getUTCDate()+n);return r;}
 function diffDays(a,b){return Math.round((b-a)/(864e5));}
 function fmtDate(d){
   var mon=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  return mon[d.getMonth()]+' '+d.getDate()+', '+d.getFullYear();
+  return mon[d.getUTCMonth()]+' '+d.getUTCDate()+', '+d.getUTCFullYear();
 }
 function fmtShort(d){
   var mon=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-  return mon[d.getMonth()]+' '+d.getDate();
+  return mon[d.getUTCMonth()]+' '+d.getUTCDate();
 }
 function parseDuration(s){
   if(typeof s==='number') return s;
@@ -42,54 +42,53 @@ function parseDuration(s){
   return m?parseInt(m[1],10):parseInt(s,10)||1;
 }
 function toYAMLDate(d){
-  var y=d.getFullYear(), m=String(d.getMonth()+1).padStart(2,'0'), dd=String(d.getDate()).padStart(2,'0');
+  var y=d.getUTCFullYear(), m=String(d.getUTCMonth()+1).padStart(2,'0'), dd=String(d.getUTCDate()).padStart(2,'0');
   return y+'-'+m+'-'+dd;
 }
 
-/* ── serialise back to YAML ── */
-function toYAML(data){
-  var out=[];
-  if(data.title) out.push('title: '+data.title);
-  if(data.sections){
-    out.push('sections:');
-    data.sections.forEach(function(sec){
-      out.push('  - name: '+sec.name);
-      out.push('    tasks:');
-      sec.tasks.forEach(function(t){
-        out.push('      - id: '+t.id);
-        out.push('        title: "'+t.title.replace(/"/g,'\\"')+'"');
-        out.push('        start: '+toYAMLDate(t._start));
-        out.push('        duration: '+diffDays(t._start,t._end)+'d');
-        if(t.depends) out.push('        depends: '+t.depends);
-      });
-    });
-  }
-  return out.join('\n')+'\n';
+function htmlText(tag,text,className){
+  var node=document.createElement(tag);
+  if(className)node.className=className;
+  node.textContent=text;
+  return node;
 }
 
 /* ── resolve tasks from parsed data ── */
 function resolveTasks(data){
   var sections=data.sections||[];
-  var taskMap={};var allTasks=[];var minD=null,maxD=null;
-  sections.forEach(function(sec,si){
+  var taskMap=Object.create(null);var allTasks=[];var minD=null,maxD=null;
+  var explicitIds=new Set();
+  sections.forEach(function(section){
+    (section.tasks||[]).forEach(function(task){
+      if(!task.id)return;
+      if(explicitIds.has(task.id))throw new Error('Duplicate task id: '+task.id);
+      explicitIds.add(task.id);
+    });
+  });
+  var rows=sections.map(function(sec,si){
     var tasks=sec.tasks||[];
-    tasks.forEach(function(t){
+    var rowTasks=tasks.map(function(t,ti){
       var start=parseDate(t.start);
       var end;
       if(t.end){end=parseDate(t.end);}
       else if(t.duration){end=addDays(start,parseDuration(t.duration));}
       else{end=addDays(start,7);}
-      var resolved={id:t.id||('t'+allTasks.length),title:t.title||'Untitled',
-        _start:start,_end:end,section:sec.name,sectionIdx:si,
+      if(!Number.isFinite(end.getTime()) || end<start) throw new Error('Invalid task end date');
+      var key=t.id||'t'+allTasks.length;
+      while(!t.id && (explicitIds.has(key)||Object.hasOwn(taskMap,key)))key+='-';
+      var resolved={id:key,title:t.title||'Untitled',taskIndex:ti,
+        _start:start,_end:end,section:sec.name||'',sectionIdx:si,
         depends:t.depends||null,color:BAR_COLORS[si%BAR_COLORS.length]};
-      taskMap[resolved.id]=resolved;
+      taskMap[key]=resolved;
       allTasks.push(resolved);
       if(!minD||start<minD)minD=start;
       if(!maxD||end>maxD)maxD=end;
+      return resolved;
     });
+    return {name:sec.name||'',tasks:rowTasks};
   });
   if(!minD){minD=new Date();maxD=addDays(minD,30);}
-  return {sections:sections,tasks:allTasks,taskMap:taskMap,minDate:addDays(minD,-3),maxDate:addDays(maxD,3)};
+  return {sections:rows,tasks:allTasks,taskMap:taskMap,minDate:addDays(minD,-3),maxDate:addDays(maxD,3)};
 }
 
 /* ── main render ── */
@@ -97,12 +96,18 @@ window.StashGantt={
   render:function(container,data,opts){
     opts=opts||{};
     var savePath=opts.savePath||null;
-    var readOnly=opts.readOnly||false;
-    if(!data||!data.sections){
-      container.innerHTML='<div style="color:'+C.red+';padding:1rem">Invalid gantt data: missing sections</div>';
+    var readOnly=opts.readOnly!==false || !savePath;
+    var resolved;
+    try{
+      if(!data || !Array.isArray(data.sections))throw new Error('Missing sections');
+      resolved=resolveTasks(data);
+    }catch(error){
+      container.replaceChildren(htmlText('div','Invalid Gantt chart: '+error.message,'error-msg'));
       return;
     }
-    var resolved=resolveTasks(data);
+    var revision=opts.revision;
+    var changed=new Set();
+    var saving=false;
     var state={
       data:data, resolved:resolved,
       viewMin:resolved.minDate, viewMax:resolved.maxDate,
@@ -116,19 +121,27 @@ window.StashGantt={
     resolved.sections.forEach(function(sec){totalRows++;totalRows+=(sec.tasks||[]).length;});
     var chartH=HEADER_H+totalRows*ROW_H+PAD;
 
-    container.innerHTML='';
+    container.replaceChildren();
     container.style.position='relative';
 
     /* toolbar */
     var toolbar=document.createElement('div');
     toolbar.className='gantt-toolbar';
-    toolbar.innerHTML=
-      '<span class="gantt-title">'+(data.title||'Gantt Chart')+'</span>'+
-      '<span class="gantt-hint">Pinch to zoom • Drag to pan'+(readOnly?'':' • Shift-drag a bar to reschedule')+'</span>'+
-      (!readOnly&&savePath?'<button class="gantt-save-btn" disabled>Save changes</button>':'');
+    toolbar.append(
+      htmlText('span',data.title||'Gantt Chart','gantt-title'),
+      htmlText('span','Pinch to zoom • Drag to pan'+
+        (readOnly?'':' • Shift-drag a bar to reschedule'),'gantt-hint')
+    );
+    var saveBtn=null, status=null;
+    if(!readOnly){
+      saveBtn=htmlText('button','Save changes','gantt-save-btn');
+      saveBtn.type='button';
+      saveBtn.disabled=true;
+      status=htmlText('span','','gantt-save-status');
+      status.setAttribute('role','status');
+      toolbar.append(saveBtn,status);
+    }
     container.appendChild(toolbar);
-
-    var saveBtn=toolbar.querySelector('.gantt-save-btn');
 
     /* svg container for scroll */
     var wrap=document.createElement('div');
@@ -150,7 +163,7 @@ window.StashGantt={
       svg.setAttribute('width',chartW);
       svg.setAttribute('height',chartH);
       svg.setAttribute('viewBox','0 0 '+chartW+' '+chartH);
-      svg.innerHTML='';
+      svg.replaceChildren();
 
       var timeW=chartW-LABEL_W-PAD;
       var viewSpan=state.viewMax-state.viewMin;
@@ -176,10 +189,10 @@ window.StashGantt={
 
       /* time axis */
       var daySpan=diffDays(state.viewMin,state.viewMax);
-      var tickDays=daySpan<=30?7:daySpan<=90?14:30;
+      var tickDays=daySpan<=30?7:daySpan<=90?14:Math.max(30,Math.ceil(daySpan/60));
       var axisY=HEADER_H-10;
       var d=new Date(state.viewMin);
-      d.setDate(d.getDate()-(d.getDay()||7)+1);
+      d.setUTCDate(d.getUTCDate()-(d.getUTCDay()||7)+1);
       while(d<=state.viewMax){
         var x=xForDate(d);
         if(x>=LABEL_W&&x<=chartW){
@@ -190,7 +203,7 @@ window.StashGantt={
       }
 
       /* today marker */
-      var today=new Date();today.setHours(0,0,0,0);
+      var today=new Date();today.setUTCHours(0,0,0,0);
       var todayX=xForDate(today);
       if(todayX>=LABEL_W&&todayX<=chartW){
         svg.appendChild(el('line',{x1:todayX,y1:HEADER_H,x2:todayX,y2:chartH,stroke:C.red,'stroke-width':1.5,opacity:0.6}));
@@ -205,9 +218,7 @@ window.StashGantt={
         svg.appendChild(elText(sec.name,12,y+SECTION_H/2+4,{fill:C.subtext1,'font-size':'12px','font-weight':'600','text-transform':'uppercase','letter-spacing':'0.5px'}));
         y+=SECTION_H;
 
-        (sec.tasks||[]).forEach(function(t){
-          var task=state.resolved.taskMap[t.id||''];
-          if(!task){y+=ROW_H;return;}
+        sec.tasks.forEach(function(task){
 
           /* row stripe */
           var rowIdx=Math.floor((y-HEADER_H)/ROW_H);
@@ -222,6 +233,7 @@ window.StashGantt={
           var x1=xForDate(task._start), x2=xForDate(task._end);
           var barW=Math.max(x2-x1,4);
           var barY=y+8, barH=ROW_H-16;
+          task.rowCenter=y+ROW_H/2;
           var isSelected=state.selected===task.id;
 
           var barG=elG({class:'gantt-bar','data-id':task.id,cursor:readOnly?'pointer':'grab'});
@@ -250,28 +262,21 @@ window.StashGantt={
         if(!task.depends)return;
         var dep=state.resolved.taskMap[task.depends];
         if(!dep)return;
-        var fromX=xForDate(dep._end), fromY=0, toX=xForDate(task._start), toY=0;
-        /* find Y positions */
-        var cy=HEADER_H;
-        resolved.sections.forEach(function(sec){
-          cy+=SECTION_H;
-          (sec.tasks||[]).forEach(function(t){
-            var tid=t.id||'';
-            if(tid===dep.id) fromY=cy+ROW_H/2;
-            if(tid===task.id) toY=cy+ROW_H/2;
-            cy+=ROW_H;
-          });
-        });
+        var fromX=xForDate(dep._end), fromY=dep.rowCenter;
+        var toX=xForDate(task._start), toY=task.rowCenter;
         if(fromY&&toY){
           var midX=fromX+(toX-fromX)/2;
           var path='M'+fromX+' '+fromY+' C'+midX+' '+fromY+' '+midX+' '+toY+' '+toX+' '+toY;
-          chartArea.appendChild(el('path',{d:path,fill:'none',stroke:C.overlay0,'stroke-width':1.5,'marker-end':'url(#arrow)'}));
+          chartArea.appendChild(el('path',{d:path,fill:'none',stroke:C.overlay0,'stroke-width':1.5,'marker-end':'url(#'+clipId+'-arrow)'}));
         }
       });
 
       /* arrow marker def */
       var markerDefs=document.createElementNS('http://www.w3.org/2000/svg','defs');
-      markerDefs.innerHTML='<marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="'+C.overlay0+'"/></marker>';
+      var marker=el('marker',{id:clipId+'-arrow',viewBox:'0 0 10 10',refX:10,refY:5,
+        markerWidth:6,markerHeight:6,orient:'auto-start-reverse'});
+      marker.appendChild(el('path',{d:'M 0 0 L 10 5 L 0 10 z',fill:C.overlay0}));
+      markerDefs.appendChild(marker);
       svg.appendChild(markerDefs);
 
       /* Append the clipped chart-area group last so its content (bars + dep
@@ -290,10 +295,12 @@ window.StashGantt={
       var task=state.resolved.taskMap[id];
       if(!task){tip.style.display='none';return;}
       var days=diffDays(task._start,task._end);
-      tip.innerHTML='<strong>'+task.title+'</strong><br>'+
-        '<span class="gantt-tip-section">'+task.section+'</span><br>'+
-        fmtDate(task._start)+' → '+fmtDate(task._end)+'<br>'+
-        '<span class="gantt-tip-dur">'+days+' day'+(days!==1?'s':'')+'</span>';
+      tip.replaceChildren(
+        htmlText('strong',task.title),document.createElement('br'),
+        htmlText('span',task.section,'gantt-tip-section'),document.createElement('br'),
+        document.createTextNode(fmtDate(task._start)+' → '+fmtDate(task._end)),
+        document.createElement('br'),htmlText('span',days+' day'+(days!==1?'s':''),'gantt-tip-dur')
+      );
       tip.style.display='block';
       var rect=container.getBoundingClientRect();
       var tx=e.clientX-rect.left+12, ty=e.clientY-rect.top-10;
@@ -323,7 +330,7 @@ window.StashGantt={
      *   above; mousedown that doesn't move beyond a few pixels stays a click). */
     svg.addEventListener('mousedown',function(e){
       var bar=e.target.closest('.gantt-bar');
-      if(!readOnly && bar && e.shiftKey){
+      if(!readOnly && !saving && bar && e.shiftKey){
         e.preventDefault();
         var id=bar.getAttribute('data-id');
         var task=state.resolved.taskMap[id];
@@ -369,8 +376,12 @@ window.StashGantt={
 
     document.addEventListener('mouseup',function(){
       if(state.dragging){
-        state.dirty=true;
-        if(saveBtn)saveBtn.disabled=false;
+        if(state.resolved.taskMap[state.dragging]._start.getTime()!==state.dragOrigStart.getTime()){
+          changed.add(state.dragging);
+          state.dirty=true;
+          saveBtn.disabled=false;
+          status.textContent='';
+        }
         state.dragging=null;
         svg.style.cursor='grab';
       }
@@ -429,32 +440,35 @@ window.StashGantt={
 
     /* save button */
     if(saveBtn&&savePath){
-      saveBtn.addEventListener('click',function(){
-        /* rebuild YAML from current task positions */
-        var newData=JSON.parse(JSON.stringify(data));
-        newData.sections.forEach(function(sec){
-          (sec.tasks||[]).forEach(function(t){
-            var task=state.resolved.taskMap[t.id];
-            if(task){
-              t.start=toYAMLDate(task._start);
-              t.duration=diffDays(task._start,task._end)+'d';
-              delete t.end;
-            }
-          });
+      saveBtn.addEventListener('click',async function(){
+        if(saving || !changed.size)return;
+        var changes=Array.from(changed,function(key){
+          var task=resolved.taskMap[key];
+          return {section:task.sectionIdx,task:task.taskIndex,
+            start:toYAMLDate(task._start),end:toYAMLDate(task._end)};
         });
-        var yaml=toYAML(newData);
-        var form=new FormData();
-        form.append('path',savePath);
-        form.append('content',yaml);
-        fetch('/ui/save',{method:'POST',body:form,redirect:'manual'}).then(function(){
+        saving=true;
+        saveBtn.disabled=true;
+        status.textContent='Saving…';
+        try{
+          var path=savePath.split('/').map(encodeURIComponent).join('/');
+          var response=await fetch('/ui/gantt-schedule/'+path,{method:'PUT',
+            headers:{'Content-Type':'application/json'},redirect:'error',
+            body:JSON.stringify({revision:revision,changes:changes})});
+          var result=await response.json();
+          if(!response.ok || typeof result.revision!=='string'){
+            throw new Error(typeof result.detail==='string'?result.detail:'Unable to save');
+          }
+          revision=result.revision;
+          changed.clear();
           state.dirty=false;
-          saveBtn.disabled=true;
-          saveBtn.textContent='Saved!';
-          setTimeout(function(){saveBtn.textContent='Save changes';},2000);
-        }).catch(function(err){
-          saveBtn.textContent='Error saving';
-          setTimeout(function(){saveBtn.textContent='Save changes';saveBtn.disabled=false;},3000);
-        });
+          status.textContent='Saved';
+        }catch(error){
+          status.textContent='Save failed: '+error.message;
+        }finally{
+          saving=false;
+          saveBtn.disabled=!state.dirty;
+        }
       });
     }
 
