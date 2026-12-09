@@ -1734,6 +1734,8 @@ def _page(
     path: str = "",
     hide_edit: bool = False,
     folder_path: str | None = None,
+    *,
+    oauth_enabled: bool = False,
 ) -> str:
     """Wrap content in the three-panel layout."""
     right_panel = f'<aside class="right-panel">{right}</aside>' if right else ""
@@ -1788,6 +1790,9 @@ def _page(
             f'<button class="panel-toggle" onclick="toggleRight()" '
             f'title="Toggle info panel">{_icon("panel-right")}</button>'
         )
+
+    if oauth_enabled:
+        toolbar_right_items += '<a class="btn-activity" href="/auth/logout">Sign out</a>'
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -2003,6 +2008,7 @@ def create_ui_router(
     link_index: LinkIndex | None = None,
     *,
     emit_event=emit,
+    oauth_enabled: bool = False,
 ) -> APIRouter:
     """Create UI router with content browser & editor.
 
@@ -2015,6 +2021,7 @@ def create_ui_router(
             and revision views. History UI shows an enablement message when omitted.
         link_index: Optional LinkIndex shared with the MCP server; one is
             created when omitted.
+        oauth_enabled: Show the sign-out link in the shared toolbar.
 
     Returns:
         FastAPI router for UI
@@ -2023,6 +2030,7 @@ def create_ui_router(
     if link_index is None:
         link_index = LinkIndex(filesystem)
     router = APIRouter()
+    render_page = functools.partial(_page, oauth_enabled=oauth_enabled)
 
     @router.get("/ui/mermaid-preview", response_class=HTMLResponse)
     async def mermaid_preview():
@@ -2157,7 +2165,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
                   f'<h1>{html.escape(label)}</h1><p class="activity-subtitle">'
                   'Recent commits and the files they changed.</p></div>'
                   + await _activity_html(scope))
-        return _page(
+        return render_page(
             f"Changes · {label}",
             sidebar,
             center,
@@ -2194,7 +2202,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
                 f'<p class="activity-subtitle">{html.escape(path)}</p></div>'
                 + await _activity_html(path, revision_path=path)
             )
-        return _page(f"History · {PurePosixPath(path).name}", sidebar, center,
+        return render_page(f"History · {PurePosixPath(path).name}", sidebar, center,
                      mode="history", path=path, hide_edit=read_only)
 
     # --- redirect /ui to /ui/browse/ ---
@@ -2217,7 +2225,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
                 '<div class="map-header"><h1>Document map</h1></div>'
                 '<div class="history-empty">No markdown or HTML documents to map yet.</div>'
             )
-            return _page("Document map", sidebar, center)
+            return render_page("Document map", sidebar, center)
 
         linked = {edge["source"] for edge in edges} | {edge["target"] for edge in edges}
         unlinked = len(nodes) - len(linked)
@@ -2239,7 +2247,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
             f'<script>StashMap.render(document.getElementById("map-root"),'
             f'{js_data},{{focus:{js_focus},listId:"map-list"}});</script>'
         )
-        return _page("Document map", sidebar, center)
+        return render_page("Document map", sidebar, center)
 
     # --- browse (directory listing or file view) ---
     @router.get("/ui/browse/{path:path}", response_class=HTMLResponse)
@@ -2258,7 +2266,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
                 f'<div class="breadcrumbs">{breadcrumbs}</div>'
                 '<div class="error-msg">Invalid path.</div>'
             )
-            return _page("Error", sidebar, center)
+            return render_page("Error", sidebar, center)
 
         # --- directory listing ---
         if full.is_dir():
@@ -2313,7 +2321,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
                 f"<h1>{html.escape(title)}</h1>"
                 f"{table}"
             )
-            return _page(f"Browse {title}", sidebar, center, folder_path=path)
+            return render_page(f"Browse {title}", sidebar, center, folder_path=path)
 
         # --- file view ---
         if full.is_file():
@@ -2328,7 +2336,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
                         f'<div class="breadcrumbs">{breadcrumbs}</div>'
                         f'<div class="error-msg">Error reading file: {html.escape(str(exc))}</div>'
                     )
-                    return _page("Error", sidebar, center)
+                    return render_page("Error", sidebar, center)
 
             escaped_content = html.escape(content) if content else ""
             toc_html = ""
@@ -2522,7 +2530,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
                     f'<div class="right-bottom">{_action_stack}</div>'
                 )
             hide_edit = read_only or is_binary
-            return _page(
+            return render_page(
                 PurePosixPath(path).name, sidebar, center, right, mode="view", path=path,
                 hide_edit=hide_edit,
             )
@@ -2532,7 +2540,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
             f'<div class="breadcrumbs">{breadcrumbs}</div>'
             '<div class="error-msg">Path not found.</div>'
         )
-        return _page("Not Found", sidebar, center)
+        return render_page("Not Found", sidebar, center)
 
     # also handle bare /ui/browse/ (no trailing path)
     @router.get("/ui/browse/", response_class=HTMLResponse)
@@ -2643,7 +2651,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
                 f'<div class="breadcrumbs">{breadcrumbs}</div>'
                 f'<div class="error-msg">Error: {html.escape(str(exc))}</div>'
             )
-            return _page("Error", sidebar, center)
+            return render_page("Error", sidebar, center)
 
         escaped = html.escape(content)
         center = (
@@ -2727,7 +2735,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
             "</div></form>"
             "</div></div>"
         )
-        return _page(
+        return render_page(
             f"Edit {path}", sidebar, center, right, mode="edit", path=path,
             hide_edit=read_only,
         )
@@ -2753,7 +2761,7 @@ button:focus-visible{{outline:2px solid #94e2d5}}
             f'<a href="/ui/browse/" class="btn btn-cancel">{_icon("x")} Cancel</a>'
             "</div></form>"
         )
-        return _page("New Document", sidebar, center)
+        return render_page("New Document", sidebar, center)
 
     # --- save (handles both create and edit) ---
     @router.post("/ui/save")
