@@ -379,7 +379,10 @@ async def test_stdio_works_without_http_provider_settings(content):
         assert result.structuredContent["content"] == NOTE
 
 
-def test_http_auth_requires_canonical_origin_and_redacts_callback(oauth, caplog):
+def test_http_auth_requires_canonical_origin_and_redacts_callback(oauth, caplog, monkeypatch):
+    access_logger = logging.getLogger("uvicorn.access")
+    # Uvicorn configures a dedicated non-propagating handler when a real server runs.
+    monkeypatch.setattr(access_logger, "handlers", [caplog.handler])
     with TestClient(create_app(), base_url=BASE, follow_redirects=False) as client:
         assert client.get("http://stash.example.test/ui").status_code == 400
         alias = client.get("/auth/login", headers={"Host": "alternate.example.test"})
@@ -387,7 +390,7 @@ def test_http_auth_requires_canonical_origin_and_redacts_callback(oauth, caplog)
         assert client.get("/api/health", headers={"Host": "probe.internal"}).status_code == 200
         assert client.get("/mcp", headers={"Host": "stash.example.test:443"}).status_code == 401
         with caplog.at_level(logging.INFO, logger="uvicorn.access"):
-            logging.getLogger("uvicorn.access").info(
+            access_logger.info(
                 '%s - "%s %s HTTP/%s" %d', "client", "GET",
                 "/auth/callback?code=example-code&state=example-state", "1.1", 303,
             )
