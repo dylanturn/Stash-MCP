@@ -9,8 +9,8 @@
     {
       "name": "stash-mcp",
       "source": "./plugins/stash-mcp",
-      "description": "Connect to a Stash-MCP content store with smart workflows, transaction safety, and auto-bootstrapped usage patterns",
-      "version": "0.1.5",
+      "description": "Connect Claude Code to Stash-MCP and use the bundled skill to read, search, and edit documents with the tools your server provides",
+      "version": "0.1.9",
       "author": {
         "name": "Dylan Turnbull"
       }
