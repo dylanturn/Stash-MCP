@@ -1617,7 +1617,10 @@ class SearchEngine:
                     self._filesystem.try_read_text, path, discoverable_only=True
                 )
                 if content is None or "\x00" in content:
-                    self._remove_files_locked({key})
+                    # Only evict what the index knows: scanning every cached
+                    # chunk for each never-indexed binary file is quadratic.
+                    if key in cached or key in self._verified_files:
+                        self._remove_files_locked({key})
                     continue
 
                 count = self.meta.chunk_counts.get(key, 0)

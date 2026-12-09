@@ -175,3 +175,17 @@ def test_mockup_base_anchors_assets_and_links_without_changing_the_browser_base(
     frame = BeautifulSoup(html_preview(remote, "docs/page.html", fs), "html.parser").iframe
     assert not BeautifulSoup(frame["srcdoc"], "html.parser").img.has_attr("src")
     assert json.loads(frame["data-preview-links"]) == []
+
+
+def test_query_only_links_stay_on_the_viewed_document(tmp_path):
+    fs = FileSystem(tmp_path)
+    fs.write_file(
+        "docs/guide.md", "[Source](?view=source) [Here](#intro) [Sibling](other.md?x=1)\n"
+    )
+    app = create_api(fs)
+    app.include_router(create_ui_router(fs))
+    page = BeautifulSoup(TestClient(app).get("/ui/browse/docs/guide.md").text, "html.parser")
+    links = {a.text: a["href"] for a in page.select(".markdown-body a")}
+    assert links["Source"] == "/ui/browse/docs/guide.md?view=source"
+    assert links["Here"] == "#stash-doc-intro"
+    assert links["Sibling"] == "/ui/browse/docs/other.md?x=1"

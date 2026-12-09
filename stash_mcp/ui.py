@@ -766,6 +766,7 @@ def _render_markdown(
     content: str,
     filesystem: "FileSystem | None" = None,
     base_dir: str = "",
+    document_path: str | None = None,
 ) -> tuple[str, str]:
     """Sanitize Markdown and TOC while preserving server-rendered fences as separate blocks."""
     slots: dict[str, str] = {}
@@ -787,8 +788,13 @@ def _render_markdown(
     converter = md.Markdown(
         extensions=["fenced_code", "tables", "nl2br", "toc", "sane_lists", "smarty"]
     )
-    rendered = clean_markdown(converter.convert(content), base_dir, slots=slots)
-    return rendered, clean_markdown(getattr(converter, "toc", ""), base_dir, toc=True)
+    rendered = clean_markdown(
+        converter.convert(content), base_dir, slots=slots, document_path=document_path
+    )
+    toc = clean_markdown(
+        getattr(converter, "toc", ""), base_dir, toc=True, document_path=document_path
+    )
+    return rendered, toc
 
 
 def _render_csv(content: str, suffix: str) -> tuple[str, str]:
@@ -2437,7 +2443,9 @@ button:focus-visible{{outline:2px solid #94e2d5}}
                 base_dir = str(PurePosixPath(path).parent)
                 if base_dir == ".":
                     base_dir = ""
-                rendered, toc_html = _render_markdown(content, filesystem, base_dir)
+                rendered, toc_html = _render_markdown(
+                    content, filesystem, base_dir, document_path=path
+                )
                 center = (
                     f'<div class="viewer-content markdown-body">{rendered}</div>'
                 )

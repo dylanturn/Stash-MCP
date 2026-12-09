@@ -349,6 +349,27 @@ class TestSearchEngine:
             embed_fn=mock_embed,
         )
 
+    async def test_unindexed_binary_files_skip_the_chunk_scan(self, engine, engine_dirs):
+        """A binary file that was never indexed must not trigger a scan of every chunk."""
+        content_dir, _ = engine_dirs
+        (content_dir / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
+        await engine.build_index(["docs/auth.md", "notes.md"])
+        scanned = []
+        real = engine.store.remove_by_files
+
+        def spy(paths):
+            scanned.append(set(paths))
+            return real(paths)
+
+        engine.store.remove_by_files = spy
+        await engine.build_index(["docs/auth.md", "notes.md", "logo.png"])
+        assert not any("logo.png" in paths for paths in scanned)
+        # A file that was indexed and is now binary is still evicted.
+        (content_dir / "notes.md").write_bytes(b"\x00\x01binary")
+        await engine.build_index(["docs/auth.md", "notes.md", "logo.png"])
+        assert any("notes.md" in paths for paths in scanned)
+        assert {m["file_path"] for m in engine.store._metadata} == {"docs/auth.md"}
+
     async def test_build_index(self, engine):
         """Test building the index."""
         total = await engine.build_index([

@@ -115,9 +115,15 @@ def _browse_url(path: str, query: str, fragment: str, *, markdown_anchor: bool =
     return urlunsplit(("", "", "/ui/browse/" + quote(path, safe="/"), query, fragment))
 
 
-def clean_markdown(markup: str, base_dir: str, *, toc: bool = False, slots=None) -> str:
-    """Clean the rendered HTML, then restore only this render's generated block elements."""
-    source = (base_dir + "/" if base_dir else "") + "document.md"
+def clean_markdown(
+    markup: str, base_dir: str, *, toc: bool = False, slots=None, document_path: str | None = None
+) -> str:
+    """Clean the rendered HTML, then restore only this render's generated block elements.
+
+    Links resolve against ``document_path`` when given, so a query-only link
+    such as ``?view=source`` stays on the viewed document.
+    """
+    source = document_path or (base_dir + "/" if base_dir else "") + "document.md"
     attributes = {
         "*": {"id", "title"},
         "a": {"href"},
