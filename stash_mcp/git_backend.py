@@ -1,14 +1,19 @@
 """Git backend for Stash-MCP: blame, log, diff, and periodic pull operations."""
 
+import json
 import logging
 import os
 import re
 import shlex
 import subprocess
+import tempfile
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+
+from filelock import FileLock
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +46,17 @@ class ChangedFile:
 
     path: str
     status: str
+
+
+@dataclass(frozen=True)
+class GitDraft:
+    """An owner-only clone and detached checkout of one live revision."""
+
+    path: Path
+    live_root: Path
+    base: str
+    branch: str
+    temporary: tempfile.TemporaryDirectory
 
 
 @dataclass
@@ -252,6 +268,10 @@ def _git_env() -> dict[str, str]:
     env = os.environ.copy()
     for key in (
         "STASH_GIT_SYNC_TOKEN", "STASH_GIT_CLONE_TOKEN", _TOKEN_ENV, "STASH_GIT_OPERATION_PATH",
+        # Each command selects its checkout by cwd. In particular a parent
+        # process's index/object database must never be reused by a draft.
+        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
     ):
         env.pop(key, None)
     return env
@@ -313,6 +333,14 @@ def _network_git(
     return result
 
 
+def _local_git(directory: Path, *args: str) -> str:
+    """Run a local Git operation, preserving NUL-delimited path output."""
+    result = subprocess.run(["git", *args], cwd=directory, env=_git_env(), capture_output=True)
+    if result.returncode:
+        raise RuntimeError(f"Git {args[0]} failed: {os.fsdecode(result.stderr).strip()}")
+    return os.fsdecode(result.stdout)
+
+
 class GitBackend:
     """Wraps git CLI operations used by Stash-MCP."""
 
@@ -327,6 +355,7 @@ class GitBackend:
         self.author_default = author_default
         self._sync_token = sync_token
         self._credential_url = credential_url
+        self._read_guard = None
         removed = self.remove_legacy_credentials(content_dir)
         # A gitfile, a nested content root or a relocated checkout can still
         # inherit a helper in metadata this instance must not change.
@@ -392,6 +421,10 @@ class GitBackend:
             if (git_dir / "config").is_symlink():
                 return False
 
+            top = _local_git(content_dir, "rev-parse", "--show-toplevel").rstrip("\n")
+            if Path(top).resolve() != content_dir.resolve():
+                return False
+
             # Only remove exact local values used by this helper. Other
             # helpers (and the user's global Git configuration) are preserved.
             for path in {str(helper), str(helper.absolute())}:
@@ -405,7 +438,7 @@ class GitBackend:
                     return False
             helper.unlink(missing_ok=True)
             return True
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError, RuntimeError):
             logger.warning("Could not inspect or remove the legacy Git helper")
             return False
 
@@ -449,6 +482,12 @@ class GitBackend:
                 f"Content directory '{self.content_dir}' is not a git repository. "
                 "Initialise it with 'git init' or set STASH_GIT_TRACKING=false."
             )
+
+        self._require_worktree_root()
+        admin = self._admin_dir()
+        if (admin / "stash-publication.json").exists():
+            with self.publication_lock():
+                self.check_publication_state()
 
         # Ensure a valid committer identity is present.  Check only the local
         # repo config so we don't override a developer's global identity.
@@ -501,10 +540,12 @@ class GitBackend:
         Returns:
             List of :class:`BlameLine` objects, one per file line.
         """
-        args = ["git", "blame", "--porcelain"]
+        args = [
+            "git", "--literal-pathspecs", "blame", "--no-ext-diff", "--no-textconv", "--porcelain",
+        ]
         if start_line is not None and end_line is not None:
             args.extend(["-L", f"{start_line},{end_line}"])
-        args.append(path)
+        args.extend(["--", path])
 
         result = self._run(args)
         if result.returncode != 0:
@@ -525,7 +566,10 @@ class GitBackend:
         """
         args = [
             "git",
+            "--literal-pathspecs",
             "log",
+            "--no-textconv",
+            "--no-ext-diff",
             f"--max-count={max_count}",
             "--format=%H%x00%an%x00%aI%x00%s",
         ]
@@ -624,7 +668,17 @@ class GitBackend:
             Unified diff as a string, or an error message.
         """
         ref = ref or "HEAD~1"
-        result = self._run(["git", "diff", ref, "--", path])
+        if ref.startswith("-"):
+            return "diff unavailable: invalid Git ref"
+        resolved = self._run([
+            "git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"
+        ])
+        if resolved.returncode:
+            return resolved.stderr or "diff unavailable: invalid Git ref"
+        result = self._run([
+            "git", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
+            resolved.stdout.strip(), "--", path,
+        ])
         if result.returncode != 0:
             logger.warning("git diff failed for %s: %s", path, result.stderr.strip())
             return result.stderr or "diff unavailable"
@@ -645,6 +699,7 @@ class GitBackend:
                 "show",
                 "--format=",
                 "--no-ext-diff",
+                "--no-textconv",
                 "--find-renames",
                 "--find-copies-harder",
                 commit_hash,
@@ -661,6 +716,246 @@ class GitBackend:
             )
             return result.stderr or "diff unavailable"
         return result.stdout
+
+    def _require_worktree_root(self) -> Path:
+        result = self._run(["git", "rev-parse", "--show-toplevel"])
+        root = self.content_dir.resolve()
+        if result.returncode or Path(result.stdout.rstrip("\n")).resolve() != root:
+            raise RuntimeError("Set the content root to the root of a Git working tree.")
+        return root
+
+    def _admin_dir(self) -> Path:
+        admin = Path(_local_git(self.content_dir, "rev-parse", "--absolute-git-dir").rstrip("\n"))
+        admin = admin.resolve()
+        root = self.content_dir.resolve()
+        if admin.is_relative_to(root) and ".git" not in admin.relative_to(root).parts:
+            raise RuntimeError("Move Git administrative data outside the served content.")
+        return admin
+
+    def publication_lock(self) -> FileLock:
+        """Coordinate cooperating live writers in all processes for this checkout."""
+        self._require_worktree_root()
+        return FileLock(self._admin_dir() / "stash-publication.lock", thread_local=False)
+
+    def live_read_guard(self):
+        """Share a lightweight publication fence across readers in this process."""
+        from .publication_guard import LiveReadGuard
+
+        if self._read_guard is None:
+            self._read_guard = LiveReadGuard(self._admin_dir())
+        return self._read_guard
+
+    def check_publication_state(self) -> None:
+        """Called under the live writer lock. Fail closed on an interrupted checkout."""
+        admin = self._admin_dir()
+        journal = admin / "stash-publication.json"
+        try:
+            record = json.loads(journal.read_text(encoding="utf-8"))
+            base, revision, branch = record["base"], record["revision"], record["branch"]
+            if not all(isinstance(value, str) for value in (base, revision, branch)):
+                raise ValueError("Invalid journal")
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise RuntimeError(f"Inspect the incomplete publication journal at {journal}.") from exc
+        head = _local_git(self.content_dir, "rev-parse", "HEAD").strip()
+        current_branch = self._run(["git", "symbolic-ref", "-q", "HEAD"]).stdout.strip()
+        if head == revision and current_branch == branch:
+            journal.unlink()
+            return
+        raise RuntimeError(
+            f"Interrupted Stash publication from {base} to {revision} "
+            f"on {branch or 'detached HEAD'}. "
+            "Stop Stash and compare git status and the index with those commits. "
+            f"Reconcile the affected files and HEAD, then remove {journal} before resuming."
+        )
+
+    @staticmethod
+    def _write_publication_intent(admin: Path, draft: GitDraft, revision: str) -> Path:
+        """Make the interruption marker durable before touching live files or the index."""
+        journal = admin / "stash-publication.json"
+        with journal.open("x", encoding="utf-8") as stream:
+            json.dump({"base": draft.base, "revision": revision, "branch": draft.branch}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if hasattr(os, "O_DIRECTORY"):
+            directory = os.open(admin, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        return journal
+
+    def create_draft(self) -> GitDraft:
+        """Clone committed content into private storage, including a separate object database."""
+        root = self._require_worktree_root()
+        with self.publication_lock():
+            self.check_publication_state()
+            head = self._run(["git", "rev-parse", "--verify", "HEAD^{commit}"])
+            if head.returncode:
+                raise RuntimeError("Create an initial Git commit before starting a transaction.")
+            base = head.stdout.strip()
+            branch = self._run(["git", "symbolic-ref", "-q", "HEAD"]).stdout.strip()
+        temp_parent = Path(tempfile.gettempdir()).resolve()
+        if temp_parent.is_relative_to(root):
+            temp_parent = root.parent
+        if temp_parent.is_relative_to(root):
+            raise RuntimeError("Private transaction storage must be outside the content root.")
+        private = tempfile.TemporaryDirectory(prefix="stash-mcp-draft-", dir=temp_parent)
+        enclosure = Path(private.name)
+        checkout = enclosure / "content"
+        try:
+            _local_git(
+                enclosure, "clone", "--no-checkout", "--no-tags",
+                "--separate-git-dir", str(enclosure / "git"), "--", str(root), str(checkout),
+            )
+            _local_git(checkout, "checkout", "--detach", base)
+            for key in ("user.name", "user.email"):
+                value = self._run(["git", "config", "--get", key]).stdout.rstrip("\n")
+                if value:
+                    _local_git(checkout, "config", "--local", key, value)
+            return GitDraft(checkout, root, base, branch, private)
+        except BaseException:
+            private.cleanup()
+            raise
+
+    @staticmethod
+    def discard_draft(draft: GitDraft) -> None:
+        """Only the directory allocated by create_draft is removed."""
+        draft.temporary.cleanup()
+
+    def _publish_tree(self, draft: GitDraft, revision: str, admin: Path) -> None:
+        """Fast-forward HEAD and update only the changed tree entries.
+
+        Git holds the live ref lock from the old-OID verification through
+        checkout. Its two-tree merge takes the real index lock and preserves
+        unrelated index/working-tree changes. It refuses untracked obstacles,
+        including ignored files.
+        """
+        from .publication_guard import advance_generation
+
+        root = self.content_dir
+        with subprocess.Popen(
+            ["git", "update-ref", "-m", "Stash transaction", "--stdin"],
+            cwd=root, env=_git_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        ) as refs:
+            def command(name: str) -> None:
+                refs.stdin.write(name + "\n")
+                refs.stdin.flush()
+                if refs.stdout.readline().strip() != f"{name}: ok":
+                    details = refs.stderr.read().strip()
+                    raise RuntimeError(f"Could not publish Git transaction: {details}")
+
+            try:
+                command("start")
+                refs.stdin.write(f"update HEAD {revision} {draft.base}\n")
+                command("prepare")
+                if self._run(["git", "symbolic-ref", "-q", "HEAD"]).stdout.strip() != draft.branch:
+                    raise RuntimeError("The live branch changed since the transaction started.")
+                # Preflight normal collisions before creating a recovery marker.
+                _local_git(root, "read-tree", "-n", "-m", "-u", draft.base, revision)
+                journal = self._write_publication_intent(admin, draft, revision)
+                try:
+                    advance_generation(admin)
+                except OSError:
+                    # The live files and index have not been touched.
+                    journal.unlink()
+                    raise
+                try:
+                    _local_git(root, "read-tree", "-m", "-u", draft.base, revision)
+                    command("commit")
+                except Exception as exc:
+                    # An interrupted reply may follow a successful ref commit.
+                    # Never undo the tree once HEAD contains the published revision.
+                    if self._run(["git", "rev-parse", "HEAD"]).stdout.strip() != revision:
+                        raise RuntimeError(
+                            f"Git publication interrupted. Inspect the journal at {journal}."
+                        ) from exc
+                try:
+                    journal.unlink()
+                except OSError:
+                    # Publication succeeded. The next writer can clear this
+                    # marker after verifying the ref and branch.
+                    logger.warning("Published %s; could not remove %s", revision, journal)
+            finally:
+                # EOF aborts a prepared-but-uncommitted reference transaction.
+                with suppress(BrokenPipeError):
+                    refs.stdin.close()
+
+    def publish_draft(
+        self, draft: GitDraft, message: str, author: str | None = None,
+    ) -> tuple[str, list[ChangedFile]]:
+        """Commit only the private draft and publish if its live base is still current."""
+        root = self._require_worktree_root()
+        if root != draft.live_root:
+            raise RuntimeError("The draft belongs to a different live checkout.")
+        with self.publication_lock():
+            self.check_publication_state()
+            head = _local_git(root, "rev-parse", "HEAD").strip()
+            branch = self._run(["git", "symbolic-ref", "-q", "HEAD"]).stdout.strip()
+            if head != draft.base or branch != draft.branch:
+                raise RuntimeError("The live HEAD or branch changed since the transaction started.")
+            admin = self._admin_dir()
+            if any((admin / name).exists() for name in (
+                "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+                "rebase-apply", "sequencer",
+            )):
+                raise RuntimeError("Finish the existing Git operation before publishing.")
+
+            _local_git(draft.path, "add", "-A")
+            ignored = _local_git(
+                draft.path, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"
+            )
+            if ignored:
+                raise RuntimeError("Remove or unignore ignored files in the draft before commit.")
+            diff = _local_git(
+                draft.path, "diff", "--cached", "--no-renames", "--name-status", "-z", draft.base,
+            )
+            changes, _ = _parse_name_status_tokens(diff.split("\0"))
+            if not changes:
+                return draft.base, []
+            for change in changes:
+                if change.status == "T":
+                    change.status = "M"
+            touched = {change.path for change in changes}
+            status = _local_git(
+                root, "status", "--porcelain=v1", "-z", "--no-renames",
+                "--untracked-files=all", "--ignored",
+            )
+            for record in status.split("\0"):
+                if record and record[3:] in touched:
+                    raise RuntimeError(f"Live changes conflict with the draft at {record[3:]!r}.")
+
+            # A retry after a failed publication replaces the private commit,
+            # keeping the same live parent even if the draft has since changed.
+            args = ["commit", "-m", message]
+            if _local_git(draft.path, "rev-parse", "HEAD").strip() != draft.base:
+                args.append("--amend")
+                if not author:
+                    args.append("--reset-author")
+            if author:
+                args.extend(["--author", author])
+            _local_git(draft.path, *args)
+            revision = _local_git(draft.path, "rev-parse", "HEAD").strip()
+            if _local_git(draft.path, "rev-parse", "HEAD^").strip() != draft.base:
+                raise RuntimeError("The private commit is not a direct fast-forward of its base.")
+            _local_git(
+                root, "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+                "--no-recurse-submodules", "--", str(draft.path), revision,
+            )
+            self._publish_tree(draft, revision, admin)
+            return revision, changes
+
+    def push_commit(self, remote: str, branch: str, commit_sha: str) -> None:
+        """Push the exact published revision (also safe to retry after a failed push)."""
+        if not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", commit_sha):
+            raise ValueError("A full commit object ID is required.")
+        ref = f"refs/heads/{branch}"
+        _local_git(self.content_dir, "check-ref-format", ref)
+        result = self._run_remote(["push", "--", remote, f"{commit_sha}:{ref}"], remote, push=True)
+        if result.returncode:
+            raise RuntimeError(f"git push failed: {result.stderr.strip()}")
 
     def commit(self, message: str, author: str | None = None) -> None:
         """Stage all changes and create a commit with *message*.
@@ -770,6 +1065,11 @@ class GitBackend:
             :class:`PullResult` with success flag, categorised file lists,
             and the raw git output message.
         """
+        with self.publication_lock():
+            self.check_publication_state()
+            return self._pull(remote, branch, recursive)
+
+    def _pull(self, remote: str, branch: str, recursive: bool) -> PullResult:
         # Snapshot HEAD before pulling so we can diff afterwards
         head_before_result = self._run(["git", "rev-parse", "HEAD"])
         old_head = (

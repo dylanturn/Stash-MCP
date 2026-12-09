@@ -11,13 +11,16 @@ import posixpath
 import re
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from pathlib import PurePosixPath
 from typing import Annotated
+from urllib.parse import quote
 
 from fastmcp import FastMCP
 from fastmcp.resources import FunctionResource
 from fastmcp.server.context import Context
+from fastmcp.server.dependencies import get_context
+from fastmcp.server.middleware import Middleware
 from mcp.types import ToolAnnotations
 from pydantic import AnyUrl, BaseModel, Field
 
@@ -26,7 +29,7 @@ from .events import CONTENT_CREATED, CONTENT_DELETED, CONTENT_MOVED, CONTENT_UPD
 from .filesystem import FileNotFoundError, FileSystem, FileSystemError, InvalidPathError
 from .links import BrokenLink, LinkIndex, LinkSnapshot, broken_by_moves
 from .metrics import get_metrics
-from .transactions import TransactionError, TransactionManager
+from .transactions import TransactionError, TransactionManager, session_key
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +135,9 @@ def _build_instructions(
             "before any create/edit/overwrite/move/delete, make the changes, then "
             "commit_content_transaction with a commit message to persist them (or "
             "abort_content_transaction to discard). Idle transactions are "
-            "auto-aborted after a timeout."
+            "auto-aborted after a timeout. Pass the returned transaction_id when retrying "
+            "commit or abort. File, literal-search and link tools show the "
+            "owner their private edits. Semantic search and Git history show published content."
         )
     if search_enabled:
         parts.append(
@@ -563,19 +568,41 @@ def create_mcp_server(
         """Lifespan handler to inject filesystem into context."""
         yield {"fs": filesystem}
 
-    transactions_active = (
-        not Config.READ_ONLY
-        and git_backend is not None
-        and isinstance(filesystem, TransactionManager)
-    )
+    tm = filesystem if isinstance(filesystem, TransactionManager) else None
+    transactions_active = not Config.READ_ONLY and git_backend is not None and tm is not None
+    published_fs = tm.fs if tm is not None else filesystem
+    public_reads = git_backend.live_read_guard() if git_backend is not None else None
+
+    @contextmanager
+    def read_guard(*, committed_only: bool = False):
+        view = tm.current_filesystem() if tm is not None and not committed_only else published_fs
+        check = (
+            public_reads.read()
+            if view is published_fs and public_reads is not None
+            else nullcontext()
+        )
+        with check:
+            try:
+                yield
+            finally:
+                if tm is not None and not committed_only and view is not tm.current_filesystem():
+                    raise TransactionError(
+                        "The transaction changed during this request. Retry the read."
+                    )
+
     if link_index is None:
-        link_index = LinkIndex(filesystem)
+        link_index = LinkIndex(published_fs)
+
+    def visible_links() -> LinkIndex:
+        if tm is not None and tm.in_private_transaction():
+            return LinkIndex(tm.current_filesystem())
+        return link_index
 
     # Link reporting is advisory: a move or delete that succeeded must still
     # report success if the link scan fails, so failures are logged, not raised.
     async def _link_snapshot() -> LinkSnapshot | None:
         try:
-            return await asyncio.to_thread(link_index.snapshot)
+            return await asyncio.to_thread(visible_links().snapshot)
         except Exception:
             logger.warning("Link scan before move failed", exc_info=True)
             return None
@@ -625,12 +652,22 @@ def create_mcp_server(
 
         def patching_decorator(fn):
             tool_name = fn.__name__
+            reads_content = (
+                getattr(deco_kwargs.get("annotations"), "readOnlyHint", False)
+                and tool_name != "list_content_transactions"
+            )
+            committed_only = tool_name in {"log_content", "search_content"}
 
             @functools.wraps(fn)
             async def _tracked(*args, **kwargs):
                 t0 = time.perf_counter()
                 try:
-                    result = await fn(*args, **kwargs)
+                    scope = (
+                        read_guard(committed_only=committed_only)
+                        if reads_content else nullcontext()
+                    )
+                    with scope:
+                        result = await fn(*args, **kwargs)
                     get_metrics().record_tool_call(
                         tool_name, (time.perf_counter() - t0) * 1000, True
                     )
@@ -667,41 +704,46 @@ def create_mcp_server(
 
     # --- Resources ---
 
-    # Register only README.md files as resources (for resources/list).
-    # All other files are accessible via tools and the resource template.
-    for file_path in filesystem.list_all_files():
-        if not _is_resource_file(file_path):
-            continue
-        uri = f"stash://{file_path}"
-        mime = _get_mime_type(file_path)
-        desc = _get_description(filesystem, file_path)
-        fp = file_path  # capture for closure
+    def resource_uri(path: str) -> AnyUrl:
+        return AnyUrl(f"stash://{quote(path, safe='/')}")
 
-        mcp.add_resource(
-            FunctionResource(
-                uri=AnyUrl(uri),
-                name=file_path,
-                description=desc,
-                mime_type=mime,
-                fn=lambda _fp=fp: filesystem.read_file(_fp),
-            )
+    def make_resource(path: str, visible_fs: FileSystem) -> FunctionResource:
+        return FunctionResource(
+            uri=resource_uri(path),
+            name=path,
+            description=_get_description(visible_fs, path),
+            mime_type=_get_mime_type(path),
+            fn=lambda: filesystem.read_file(path),
         )
 
-    def _register_resource(path: str) -> bool:
-        """Add a file to the MCP resource registry if it is a README.md.
+    def list_readmes(visible_fs: FileSystem) -> list[FunctionResource]:
+        return [
+            make_resource(path, visible_fs)
+            for path in visible_fs.list_all_files()
+            if _is_resource_file(path)
+        ]
 
-        Returns:
-            True if a resource was registered, False otherwise.
-        """
+    for resource in list_readmes(published_fs):
+        mcp.add_resource(resource)
+
+    if public_reads is not None:
+        class GitResources(Middleware):
+            async def on_list_resources(self, context, call_next):
+                # Another process can publish to the shared checkout between requests.
+                with read_guard():
+                    view = tm.current_filesystem() if tm is not None else published_fs
+                    return await asyncio.to_thread(list_readmes, view)
+
+            async def on_read_resource(self, context, call_next):
+                with read_guard():
+                    return await call_next(context)
+
+        mcp.add_middleware(GitResources())
+
+    def _register_resource(path: str) -> bool:
         if not _is_resource_file(path):
             return False
-        uri = f"stash://{path}"
-        mcp.add_resource(FunctionResource(
-            uri=AnyUrl(uri), name=path,
-            description=_get_description(filesystem, path),
-            mime_type=_get_mime_type(path),
-            fn=lambda _fp=path: filesystem.read_file(_fp),
-        ))
+        mcp.add_resource(make_resource(path, published_fs))
         return True
 
     def _unregister_resource(path: str) -> bool:
@@ -712,7 +754,7 @@ def create_mcp_server(
         """
         if not _is_resource_file(path):
             return False
-        uri_key = f"stash://{path}"
+        uri_key = str(resource_uri(path))
         try:
             # fastmcp 3.x: use public local_provider API
             mcp.local_provider.remove_resource(uri_key)
@@ -723,8 +765,60 @@ def create_mcp_server(
         except KeyError:
             return False
 
+    def publish_change(event_type: str, path: str, source: str | None = None) -> bool:
+        """Update shared resources and dispatch a published content event."""
+        list_changed = False
+        if event_type == CONTENT_CREATED:
+            list_changed = _register_resource(path)
+        elif event_type == CONTENT_DELETED:
+            list_changed = _unregister_resource(path)
+        elif event_type == CONTENT_MOVED:
+            removed = _unregister_resource(source)
+            list_changed = _register_resource(path) or removed
+        elif _is_resource_file(path):
+            _unregister_resource(path)
+            _register_resource(path)
+
+        if source is None:
+            emit_event(event_type, path)
+        else:
+            emit_event(event_type, path, source_path=source)
+        return list_changed
+
+    async def notify_write(
+        ctx: Context, event_type: str, path: str, source: str | None = None,
+        *, batch: bool = False,
+    ) -> bool:
+        if tm is not None:
+            return False  # Draft changes are announced together after publication.
+        list_changed = publish_change(event_type, path, source)
+        if event_type == CONTENT_UPDATED and _is_resource_file(path):
+            await ctx.session.send_resource_updated(uri=resource_uri(path))
+        if list_changed and not batch:
+            await ctx.send_resource_list_changed()
+        return list_changed
+
+    if tm is not None:
+        async def on_published(changes):
+            statuses = {"A": CONTENT_CREATED, "D": CONTENT_DELETED, "M": CONTENT_UPDATED}
+            list_changed = False
+            updated = []
+            for change in changes:
+                event_type = statuses[change.status]
+                list_changed = publish_change(event_type, change.path) or list_changed
+                if event_type == CONTENT_UPDATED and _is_resource_file(change.path):
+                    updated.append(change.path)
+            if list_changed or updated:
+                ctx = get_context()
+                if list_changed:
+                    await ctx.send_resource_list_changed()
+                for path in updated:
+                    await ctx.session.send_resource_updated(uri=resource_uri(path))
+
+        tm.set_publish_callback(on_published)
+
     # Resource template for dynamic access (resources/templates/list)
-    @mcp.resource("stash://{path}", mime_type="text/plain", description="Read any file by path")
+    @mcp.resource("stash://{path*}", mime_type="text/plain", description="Read any file by path")
     def read_resource(path: str) -> str:
         """Read a file by its path."""
         try:
@@ -769,9 +863,7 @@ def create_mcp_server(
                     "it or edit_content for targeted edits."
                 )
             filesystem.write_file(path, content)
-            if _register_resource(path):
-                await ctx.send_resource_list_changed()
-            emit_event(CONTENT_CREATED, path)
+            await notify_write(ctx, CONTENT_CREATED, path)
             logger.info(f"Created: {path}")
             return f"Created: {path}"
 
@@ -857,14 +949,10 @@ def create_mcp_server(
             # write gate re-arms the idle timeout with asyncio.create_task.
             filesystem.write_bytes(path, data)
             if exists:
-                if _is_resource_file(path):
-                    await ctx.session.send_resource_updated(uri=AnyUrl(f"stash://{path}"))
-                emit_event(CONTENT_UPDATED, path)
+                await notify_write(ctx, CONTENT_UPDATED, path)
                 logger.info(f"Uploaded (replaced): {path} ({len(data)} bytes)")
             else:
-                if _register_resource(path):
-                    await ctx.send_resource_list_changed()
-                emit_event(CONTENT_CREATED, path)
+                await notify_write(ctx, CONTENT_CREATED, path)
                 logger.info(f"Uploaded: {path} ({len(data)} bytes)")
             return {
                 "path": path,
@@ -916,10 +1004,7 @@ def create_mcp_server(
                     f"File '{path}' does not exist. Use create_content for new files."
                 )
             filesystem.write_file(path, content)
-            if _is_resource_file(path):
-                uri = AnyUrl(f"stash://{path}")
-                await ctx.session.send_resource_updated(uri=uri)
-            emit_event(CONTENT_UPDATED, path)
+            await notify_write(ctx, CONTENT_UPDATED, path)
             logger.info(f"Updated: {path}")
             return f"Updated: {path}"
 
@@ -965,10 +1050,7 @@ def create_mcp_server(
                 )
             new_content = _apply_edits(current, edits, file_path)
             filesystem.write_file(file_path, new_content)
-            if _is_resource_file(file_path):
-                uri = AnyUrl(f"stash://{file_path}")
-                await ctx.session.send_resource_updated(uri=uri)
-            emit_event(CONTENT_UPDATED, file_path)
+            await notify_write(ctx, CONTENT_UPDATED, file_path)
             logger.info(f"Edited: {file_path}")
             new_sha = hashlib.sha256(new_content.encode("utf-8")).hexdigest()
             return {"path": file_path, "result": "ok", "new_sha": new_sha}
@@ -1036,10 +1118,7 @@ def create_mcp_server(
             results = []
             for op in edit_operations:
                 filesystem.write_file(op.file_path, new_contents[op.file_path])
-                if _is_resource_file(op.file_path):
-                    uri = AnyUrl(f"stash://{op.file_path}")
-                    await ctx.session.send_resource_updated(uri=uri)
-                emit_event(CONTENT_UPDATED, op.file_path)
+                await notify_write(ctx, CONTENT_UPDATED, op.file_path)
                 logger.info(f"Edited: {op.file_path}")
                 new_sha = hashlib.sha256(new_contents[op.file_path].encode("utf-8")).hexdigest()
                 results.append({"path": op.file_path, "result": "ok", "new_sha": new_sha})
@@ -1100,13 +1179,12 @@ def create_mcp_server(
                         "The file may have changed since it was last read."
                     )
             filesystem.delete_file(path)
-            if _unregister_resource(path):
-                await ctx.send_resource_list_changed()
-            emit_event(CONTENT_DELETED, path)
+            await notify_write(ctx, CONTENT_DELETED, path)
             logger.info(f"Deleted: {path}")
             message = f"Deleted: {path}"
             def _references() -> tuple[list, list[str]]:
-                return link_index.backlinks(_content_key(path)), link_index.unscanned()
+                links = visible_links()
+                return links.backlinks(_content_key(path)), links.unscanned()
 
             try:
                 dangling, unscanned = await asyncio.to_thread(_references)
@@ -1438,9 +1516,10 @@ def create_mcp_server(
                 f"inspect_content_links works on files; '{path}' is a directory."
             )
         key = _content_key(path)
-        incoming = await asyncio.to_thread(link_index.backlinks, key)
-        outgoing = await asyncio.to_thread(link_index.outgoing, key)
-        unscanned = await asyncio.to_thread(link_index.unscanned)
+        links = visible_links()
+        incoming = await asyncio.to_thread(links.backlinks, key)
+        outgoing = await asyncio.to_thread(links.outgoing, key)
+        unscanned = await asyncio.to_thread(links.unscanned)
         return {
             "path": key,
             "exists": resolved.is_file(),
@@ -1621,11 +1700,7 @@ def create_mcp_server(
             """
             links_before = await _link_snapshot()
             filesystem.move_file(source_path, dest_path)
-            source_was_resource = _unregister_resource(source_path)
-            dest_is_resource = _register_resource(dest_path)
-            if source_was_resource or dest_is_resource:
-                await ctx.send_resource_list_changed()
-            emit_event(CONTENT_MOVED, dest_path, source_path=source_path)
+            await notify_write(ctx, CONTENT_MOVED, dest_path, source_path)
             logger.info(f"Moved: {source_path} -> {dest_path}")
             message = f"Moved: {source_path} -> {dest_path}"
             checked = _links_broken_by(links_before, {source_path: dest_path})
@@ -1687,11 +1762,8 @@ def create_mcp_server(
             # Handle resource registration changes for any README.md files
             resources_changed = False
             for old_path, new_path in moved_files:
-                if _unregister_resource(old_path):
+                if await notify_write(ctx, CONTENT_MOVED, new_path, old_path, batch=True):
                     resources_changed = True
-                if _register_resource(new_path):
-                    resources_changed = True
-                emit_event(CONTENT_MOVED, new_path, source_path=old_path)
 
             if resources_changed:
                 await ctx.send_resource_list_changed()
@@ -1790,11 +1862,8 @@ def create_mcp_server(
 
             for m in moves:
                 filesystem.move_file(m.source_path, m.dest_path)
-                if _unregister_resource(m.source_path):
+                if await notify_write(ctx, CONTENT_MOVED, m.dest_path, m.source_path, batch=True):
                     resources_changed = True
-                if _register_resource(m.dest_path):
-                    resources_changed = True
-                emit_event(CONTENT_MOVED, m.dest_path, source_path=m.source_path)
                 logger.info(f"Moved: {m.source_path} -> {m.dest_path}")
                 results.append({
                     "source": m.source_path,
@@ -1915,6 +1984,16 @@ def create_mcp_server(
     # --- Git tools (registered only when GIT_TRACKING is enabled) ---
 
     if git_backend is not None:
+        def git_path(view: FileSystem, path: str) -> str:
+            return view._resolve_path(path).relative_to(view.content_dir).as_posix()
+
+        def working_tree_file(path: str):
+            view = tm.current_filesystem() if tm is not None else published_fs
+            if view is published_fs:
+                return git_backend, git_path(view, path)
+            from .git_backend import GitBackend
+
+            return GitBackend(view.content_dir), git_path(view, path)
 
         @mcp.tool(
             annotations=ToolAnnotations(
@@ -1944,6 +2023,7 @@ def create_mcp_server(
             """
             import asyncio
 
+            path = git_path(published_fs, path)
             entries = await asyncio.to_thread(git_backend.log, path, max_count)
             if not entries:
                 return f"No git history found for '{path}'."
@@ -1987,7 +2067,8 @@ def create_mcp_server(
             """
             import asyncio
 
-            return await asyncio.to_thread(git_backend.diff, path, ref)
+            backend, path = working_tree_file(path)
+            return await asyncio.to_thread(backend.diff, path, ref)
 
         @mcp.tool(
             annotations=ToolAnnotations(
@@ -2029,9 +2110,8 @@ def create_mcp_server(
             """
             import asyncio
 
-            blame_lines = await asyncio.to_thread(
-                git_backend.blame, path, start_line, end_line
-            )
+            backend, path = working_tree_file(path)
+            blame_lines = await asyncio.to_thread(backend.blame, path, start_line, end_line)
             if not blame_lines:
                 return f"No blame data available for '{path}'."
             lines = []
@@ -2045,8 +2125,6 @@ def create_mcp_server(
     # --- Transaction tools (only when write mode + git tracking are both active) ---
 
     if not Config.READ_ONLY and git_backend is not None:
-        tm = filesystem if isinstance(filesystem, TransactionManager) else None
-
         if tm is not None:
 
             @mcp.tool(
@@ -2073,7 +2151,7 @@ def create_mcp_server(
                 Returns:
                     Transaction UUID string
                 """
-                session_id = str(id(ctx.session))
+                session_id = session_key(ctx)
                 try:
                     txn_id = await tm.start_transaction(
                         session_id,
@@ -2110,30 +2188,33 @@ def create_mcp_server(
                         "defaults to the repository's configured identity"
                     ),
                 ] = None,
+                transaction_id: str | None = None,
             ) -> str:
                 """Commit all changes in the active transaction.
 
-                Runs ``git add -A && git commit -m <message>`` and, when
-                GIT_SYNC_ENABLED is true, pushes to the configured remote.
+                Publishes the private changes to the local repository and, when
+                GIT_SYNC_ENABLED is true, pushes the resulting commit.
                 Releases the transaction lock so other sessions may proceed.
 
                 Args:
                     message: Commit message describing the changes
+                    transaction_id: ID from start_content_transaction. Supply it for retries.
                     author: Optional commit author in ``"Name <email>"`` format.
                         Defaults to the repository's configured identity.
                 Returns:
                     Confirmation string
                 """
-                session_id = str(id(ctx.session))
+                session_id = session_key(ctx)
                 sync_remote = Config.GIT_SYNC_REMOTE if Config.GIT_SYNC_ENABLED else None
                 sync_branch = Config.GIT_SYNC_BRANCH if Config.GIT_SYNC_ENABLED else None
                 try:
-                    await tm.end_transaction(
-                        session_id, message, author, sync_remote, sync_branch
+                    commit = await tm.end_transaction(
+                        session_id, message, author, sync_remote, sync_branch,
+                        transaction_id=transaction_id,
                     )
                 except TransactionError as exc:
                     raise ValueError(str(exc))
-                return f"Transaction committed: {message}"
+                return f"Transaction committed: {commit} — {message}"
 
             @mcp.tool(
                 annotations=ToolAnnotations(
@@ -2144,18 +2225,20 @@ def create_mcp_server(
                     openWorldHint=False,
                 )
             )
-            async def abort_content_transaction(ctx: Context) -> str:
+            async def abort_content_transaction(
+                ctx: Context, transaction_id: str | None = None,
+            ) -> str:
                 """Abort the active transaction and discard all uncommitted changes.
 
-                Runs ``git reset --hard HEAD``, resumes git sync, and releases
-                the transaction lock.
+                Removes the private workspace and releases the transaction lock.
+                Supply the ID from start_content_transaction when retrying an abort.
 
                 Returns:
                     Confirmation string
                 """
-                session_id = str(id(ctx.session))
+                session_id = session_key(ctx)
                 try:
-                    await tm.abort_transaction(session_id)
+                    await tm.abort_transaction(session_id, transaction_id=transaction_id)
                 except TransactionError as exc:
                     raise ValueError(str(exc))
                 return "Transaction aborted."
@@ -2180,7 +2263,7 @@ def create_mcp_server(
                     A dict with 'has_active_transaction' (bool) and optional
                     transaction details.
                 """
-                session_id = str(id(ctx.session))
+                session_id = session_key(ctx)
                 return tm.get_transaction_status(session_id)
 
     return mcp

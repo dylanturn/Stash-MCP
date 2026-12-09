@@ -7,7 +7,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
+from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from filelock import Timeout
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .api import create_api
@@ -222,34 +224,53 @@ def _task_done_callback(task: asyncio.Task) -> None:
         logger.error(f"Background task {task.get_name()} failed: {exc}", exc_info=exc)
 
 
-async def _git_sync_loop(
-    git_backend, emit_event, sync_event: asyncio.Event | None = None
-) -> None:
-    """Periodic git pull task.  Runs until cancelled."""
+async def _git_sync_loop(git_backend, emit_event, transaction_manager) -> None:
+    """Periodically pull and notify readers about published changes."""
     remote = Config.GIT_SYNC_REMOTE
     branch = Config.GIT_SYNC_BRANCH
-    interval = Config.GIT_SYNC_INTERVAL
     recursive = Config.GIT_SYNC_RECURSIVE
-
     while True:
         try:
-            if sync_event is None or sync_event.is_set():
+            if transaction_manager is None:
                 result = await asyncio.to_thread(git_backend.pull, remote, branch, recursive)
-                if result.success:
-                    logger.info("Git sync: %s", result.message or "up to date")
-                    for path in result.added_files:
-                        emit_event(CONTENT_CREATED, path)
-                    for path in result.modified_files:
-                        emit_event(CONTENT_UPDATED, path)
-                    for path in result.deleted_files:
-                        emit_event(CONTENT_DELETED, path)
-                else:
-                    logger.warning("Git sync pull failed: %s", result.message)
             else:
+                result = await transaction_manager.pull_if_idle(remote, branch, recursive)
+            if result is None:
                 logger.debug("Git sync skipped: transaction in progress")
+            elif result.success:
+                logger.info("Git sync: %s", result.message or "up to date")
+                for path in result.added_files:
+                    emit_event(CONTENT_CREATED, path)
+                for path in result.modified_files:
+                    emit_event(CONTENT_UPDATED, path)
+                for path in result.deleted_files:
+                    emit_event(CONTENT_DELETED, path)
+            else:
+                logger.warning("Git sync pull failed: %s", result.message)
         except Exception as exc:
             logger.warning("Git sync error: %s", exc)
-        await asyncio.sleep(interval)
+        await asyncio.sleep(Config.GIT_SYNC_INTERVAL)
+
+
+@asynccontextmanager
+async def git_session(git_backend, emit_event, transaction_manager):
+    """Own the sync task and private workspaces for one running service."""
+    sync_task = None
+    if git_backend is not None and Config.GIT_SYNC_ENABLED:
+        sync_task = asyncio.create_task(
+            _git_sync_loop(git_backend, emit_event, transaction_manager), name="git-sync"
+        )
+    try:
+        yield
+    finally:
+        if sync_task is not None:
+            sync_task.cancel()
+            try:
+                await sync_task
+            except asyncio.CancelledError:
+                pass
+        if transaction_manager is not None:
+            await transaction_manager.close()
 
 
 def create_app():
@@ -325,17 +346,11 @@ def create_app():
 
     @asynccontextmanager
     async def _combined_lifespan(fastapi_app):
-        # Set up a sync-pause event and register callbacks on the TransactionManager
-        # so that git sync is suspended for the duration of any active transaction.
-        sync_event = asyncio.Event()
-        sync_event.set()  # set = sync allowed; cleared = sync paused during a transaction
-        if transaction_manager is not None:
-            transaction_manager.set_sync_callbacks(
-                pause=lambda: sync_event.clear(),
-                resume=lambda: sync_event.set(),
-            )
-
-        async with events.index_changes(search_engine), mcp_lifespan(fastapi_app):
+        async with (
+            events.index_changes(search_engine),
+            mcp_lifespan(fastapi_app),
+            git_session(git_backend, on_content_changed, transaction_manager),
+        ):
             get_metrics().record_server_event("startup")
             # Startup: scan the store for links in the background, so the
             # first page view does not wait on rendering every document.
@@ -354,25 +369,9 @@ def create_app():
                 task = asyncio.create_task(_do_build())
                 task.add_done_callback(_task_done_callback)
 
-            # Start periodic git sync task if configured
-            sync_task = None
-            if git_backend is not None and Config.GIT_SYNC_ENABLED:
-                sync_task = asyncio.create_task(
-                    _git_sync_loop(git_backend, on_content_changed, sync_event),
-                    name="git-sync",
-                )
-                sync_task.add_done_callback(_task_done_callback)
-
             try:
                 yield
             finally:
-                # Shutdown: cancel the sync task gracefully
-                if sync_task is not None and not sync_task.done():
-                    sync_task.cancel()
-                    try:
-                        await sync_task
-                    except asyncio.CancelledError:
-                        pass
                 get_metrics().record_server_event("shutdown")
                 get_metrics().close()
 
@@ -407,6 +406,58 @@ def create_app():
             await self.app(scope, receive, send)
 
     app.add_middleware(_MCPSlashMiddleware)
+
+    if git_backend is not None:
+        from .publication_guard import PublicationBusyError
+
+        guard = git_backend.live_read_guard()
+
+        @app.middleware("http")
+        async def coordinate_live_content(request, call_next):
+            # REST and UI writes go straight to the served checkout. Serialize
+            # these with the Git checkout update, including across processes.
+            path = request.url.path
+            if not path.startswith(("/api/", "/ui/")) or path == "/api/health":
+                return await call_next(request)
+            if request.method in {"GET", "HEAD"}:
+                # These handlers finish rendering or reading the file before
+                # sending headers. Reject a response assembled across revisions.
+                try:
+                    token = guard.start_read()
+                    response = await call_next(request)
+                    guard.finish_read(token)
+                except PublicationBusyError:
+                    return PlainTextResponse(
+                        "The checkout is being updated. Retry this read.",
+                        status_code=503, headers={"Retry-After": "1"},
+                    )
+                return response
+            live_write = path.startswith("/api/content/") or (
+                path.startswith("/ui/") and path != "/ui/parse-gantt"
+            )
+            if transaction_manager is None or request.method == "OPTIONS" or not live_write:
+                return await call_next(request)
+
+            lock = await asyncio.to_thread(git_backend.publication_lock)
+            while True:
+                try:
+                    lock.acquire(timeout=0)
+                    break
+                except Timeout:
+                    # A cancelled request never leaves a worker acquiring a
+                    # lock after the request has gone away.
+                    await asyncio.sleep(0.05)
+            try:
+                try:
+                    git_backend.check_publication_state()
+                except RuntimeError as exc:
+                    logger.error("Content write paused: %s", exc)
+                    return PlainTextResponse(
+                        "Git publication needs administrator attention", status_code=503
+                    )
+                return await call_next(request)
+            finally:
+                lock.release()
 
     return app
 

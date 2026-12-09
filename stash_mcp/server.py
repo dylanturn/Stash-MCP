@@ -8,8 +8,10 @@ import sys
 from .config import Config
 from .events import ContentEvents
 from .filesystem import FileSystem
+from .main import _create_git_backend, _maybe_clone_repo, git_session
 from .mcp_server import create_mcp_server
 from .metrics import get_metrics, init_metrics
+from .transactions import TransactionManager
 
 # Configure logging
 logging.basicConfig(
@@ -17,48 +19,6 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
-
-
-def _maybe_clone_repo() -> None:
-    """Clone remote repo into content dir if STASH_GIT_CLONE_URL is configured."""
-    if not Config.GIT_CLONE_URL:
-        return
-
-    content_dir = Config.CONTENT_DIR
-
-    if content_dir.exists() and any(content_dir.iterdir()):
-        git_dir = content_dir / ".git"
-        if git_dir.exists():
-            logger.info("Content directory already contains a git repo, skipping clone")
-            return
-        logger.error(
-            "Content directory %s is non-empty but not a git repo. "
-            "Cannot clone into it. Clear the directory or remove STASH_GIT_CLONE_URL.",
-            content_dir,
-        )
-        raise SystemExit(1)
-
-    from .git_backend import GitBackend
-
-    logger.info(
-        "Cloning branch %s into %s",
-        Config.GIT_CLONE_BRANCH,
-        content_dir,
-    )
-    try:
-        GitBackend.clone(
-            url=Config.GIT_CLONE_URL,
-            target_dir=content_dir,
-            branch=Config.GIT_CLONE_BRANCH,
-            token=Config.GIT_CLONE_TOKEN,
-            recursive=Config.GIT_SYNC_RECURSIVE,
-        )
-    except RuntimeError as exc:
-        logger.error("Clone failed: %s", exc)
-        raise SystemExit(1) from exc
-
-    Config.GIT_TRACKING = True
-    logger.info("Clone complete. Git tracking auto-enabled.")
 
 
 def _create_search_engine(filesystem: FileSystem):
@@ -108,33 +68,6 @@ def _create_search_engine(filesystem: FileSystem):
         return None
 
 
-def _create_git_backend():
-    """Validate git config and return a GitBackend, or None if tracking is off."""
-    from .git_backend import GitBackend
-
-    if not Config.GIT_TRACKING:
-        GitBackend.remove_legacy_credentials(Config.CONTENT_DIR)
-        return None
-
-    backend = GitBackend(
-        Config.CONTENT_DIR,
-        sync_token=Config.GIT_SYNC_TOKEN or (
-            Config.GIT_CLONE_TOKEN if Config.GIT_CLONE_URL else None
-        ),
-        credential_url=Config.GIT_SYNC_URL if Config.GIT_SYNC_TOKEN else Config.GIT_CLONE_URL,
-        author_default=Config.GIT_AUTHOR_DEFAULT,
-    )
-
-    try:
-        backend.validate()
-    except RuntimeError as exc:
-        logger.error("Git tracking enabled but validation failed: %s", exc)
-        raise SystemExit(1) from exc
-
-    logger.info("Git tracking active (content_dir=%s)", Config.CONTENT_DIR)
-    return backend
-
-
 async def main():
     """Run the Stash MCP server over stdio."""
     logger.info("Starting Stash-MCP server...")
@@ -164,10 +97,15 @@ async def main():
     search_engine = _create_search_engine(filesystem)
     git_backend = _create_git_backend()
 
+    transaction_manager = None
+    if git_backend is not None and not Config.READ_ONLY:
+        transaction_manager = TransactionManager(filesystem, git_backend)
+
     # Create FastMCP server and run with stdio transport
     events = ContentEvents()
     mcp = create_mcp_server(
-        filesystem, search_engine=search_engine, git_backend=git_backend, emit_event=events.emit
+        transaction_manager or filesystem, search_engine=search_engine,
+        git_backend=git_backend, emit_event=events.emit,
     )
 
     if search_engine is not None:
@@ -178,7 +116,10 @@ async def main():
     get_metrics().record_server_event("startup")
     logger.info(f"Server running with content dir: {Config.CONTENT_DIR}")
     try:
-        async with events.index_changes(search_engine):
+        async with (
+            events.index_changes(search_engine),
+            git_session(git_backend, events.emit, transaction_manager),
+        ):
             await mcp.run_stdio_async()
     finally:
         get_metrics().record_server_event("shutdown")
