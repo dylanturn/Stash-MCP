@@ -9,6 +9,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 
 from .config import Config
@@ -88,14 +89,48 @@ def create_api(
         lifespan=lifespan,
     )
 
-    # Add CORS middleware
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    trusted_origins = Config.ALLOWED_ORIGINS
+    if trusted_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(trusted_origins),
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+            expose_headers=["Mcp-Session-Id", "MCP-Protocol-Version"],
+        )
+
+    @app.middleware("http")
+    async def protect_browser_access(request: Request, call_next):
+        # CORS alone only controls reading a response. Browser form posts can
+        # reach a mutating handler without an OPTIONS preflight.
+        origins = request.headers.getlist("origin")
+        if origins:
+            same_origin = f"{request.url.scheme}://{request.url.netloc}"
+            # The opaque diagram frame loads two public, packaged scripts.
+            diagram_asset = (
+                origins == ["null"] and request.method in {"GET", "HEAD"}
+                and request.url.path in {
+                    "/static/mermaid-preview.js", "/static/vendor/mermaid.min.js",
+                }
+            )
+            if not diagram_asset and (
+                len(origins) != 1 or origins[0] not in (same_origin, *trusted_origins)
+            ):
+                return PlainTextResponse("Browser origin is not permitted", status_code=403)
+        elif request.method not in {"GET", "HEAD", "OPTIONS"} and (
+            request.headers.get("sec-fetch-site") in {"cross-site", "same-site"}
+        ):
+            return PlainTextResponse("Cross-origin browser write is not permitted", status_code=403)
+
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        if response.headers.get("content-type", "").startswith("text/html"):
+            # Isolated renderer endpoints set their own narrower frame policy.
+            response.headers.setdefault(
+                "Content-Security-Policy", "frame-ancestors 'none'; frame-src 'self'"
+            )
+        return response
 
     @app.middleware("http")
     async def _metrics_middleware(request: Request, call_next):
