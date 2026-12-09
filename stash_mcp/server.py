@@ -96,6 +96,8 @@ async def main():
     # Optionally create search engine and git backend
     search_engine = _create_search_engine(filesystem)
     git_backend = _create_git_backend()
+    if git_backend is not None and search_engine is not None:
+        search_engine.index_read_guard = git_backend.live_read_guard()
 
     transaction_manager = None
     if git_backend is not None and not Config.READ_ONLY:
@@ -109,8 +111,7 @@ async def main():
     )
 
     if search_engine is not None:
-        files = filesystem.list_all_files()
-        await search_engine.build_index(files)
+        await search_engine.build_index()
         logger.info("Search index built")
 
     get_metrics().record_server_event("startup")

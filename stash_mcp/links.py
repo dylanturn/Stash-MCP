@@ -572,13 +572,13 @@ class LinkIndex:
         While this is non-empty, backlinks and move checks are incomplete:
         links inside these documents are not in the graph.
         """
-        with self._lock:
+        with self._lock, self._filesystem.git_metadata_snapshot():
             self._refresh()
             return sorted(path for path, doc in self._documents.items() if not doc.scanned)
 
     def backlinks(self, path: str) -> list[Backlink]:
         """Return the documents that reference `path`, sorted by path."""
-        with self._lock:
+        with self._lock, self._filesystem.git_metadata_snapshot():
             self._refresh()
             return list(self._incoming.get(path, ()))
 
@@ -591,7 +591,7 @@ class LinkIndex:
 
     def outgoing(self, path: str) -> list[OutgoingLink]:
         """Return the files `path` references, sorted by path."""
-        with self._lock:
+        with self._lock, self._filesystem.git_metadata_snapshot():
             self._refresh()
             doc = self._documents.get(path)
             if doc is None:
@@ -603,7 +603,7 @@ class LinkIndex:
 
     def snapshot(self) -> LinkSnapshot:
         """Capture every reference and file, to judge a move against."""
-        with self._lock:
+        with self._lock, self._filesystem.git_metadata_snapshot():
             self._refresh()
             directories = {
                 parent.as_posix()
@@ -641,7 +641,7 @@ class LinkIndex:
         `{source, target, kind}` by path and only point at files that exist,
         so broken links and links to folders are left out.
         """
-        with self._lock:
+        with self._lock, self._filesystem.git_metadata_snapshot():
             self._refresh()
             edges = [
                 {"source": source, "target": target, "kind": kind}

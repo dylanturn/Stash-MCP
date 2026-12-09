@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import shlex
+import stat
 import subprocess
 import tempfile
 from contextlib import suppress
@@ -14,6 +15,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from filelock import FileLock
+
+from .filesystem import FileSystem
 
 logger = logging.getLogger(__name__)
 
@@ -758,6 +761,16 @@ class GitBackend:
             return
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise RuntimeError(f"Inspect the incomplete publication journal at {journal}.") from exc
+        if record.get("operation") == "pull":
+            # Pull can merge, rebase, or update several nested submodules. Its
+            # parent ref alone cannot prove that its checkout finished, and a
+            # Git subprocess can outlive an interrupted Stash process.
+            raise RuntimeError(
+                f"Interrupted Stash pull from {base or 'unborn HEAD'} toward {revision} "
+                f"on {branch or 'detached HEAD'}. Stop Stash and any active pull. "
+                "Inspect the working tree, index, Git operation state and submodules. "
+                f"Reconcile them before removing {journal} and resuming."
+            )
         head = _local_git(self.content_dir, "rev-parse", "HEAD").strip()
         current_branch = self._run(["git", "symbolic-ref", "-q", "HEAD"]).stdout.strip()
         if head == revision and current_branch == branch:
@@ -771,11 +784,11 @@ class GitBackend:
         )
 
     @staticmethod
-    def _write_publication_intent(admin: Path, draft: GitDraft, revision: str) -> Path:
+    def _write_publication_intent(admin: Path, record: dict) -> Path:
         """Make the interruption marker durable before touching live files or the index."""
         journal = admin / "stash-publication.json"
         with journal.open("x", encoding="utf-8") as stream:
-            json.dump({"base": draft.base, "revision": revision, "branch": draft.branch}, stream)
+            json.dump(record, stream)
             stream.flush()
             os.fsync(stream.fileno())
         if hasattr(os, "O_DIRECTORY"):
@@ -784,6 +797,14 @@ class GitBackend:
                 os.fsync(directory)
             finally:
                 os.close(directory)
+        try:
+            from .publication_guard import advance_generation
+
+            advance_generation(admin)
+        except OSError:
+            # The live files and index have not been touched.
+            journal.unlink()
+            raise
         return journal
 
     def create_draft(self) -> GitDraft:
@@ -832,8 +853,6 @@ class GitBackend:
         unrelated index/working-tree changes. It refuses untracked obstacles,
         including ignored files.
         """
-        from .publication_guard import advance_generation
-
         root = self.content_dir
         with subprocess.Popen(
             ["git", "update-ref", "-m", "Stash transaction", "--stdin"],
@@ -855,13 +874,9 @@ class GitBackend:
                     raise RuntimeError("The live branch changed since the transaction started.")
                 # Preflight normal collisions before creating a recovery marker.
                 _local_git(root, "read-tree", "-n", "-m", "-u", draft.base, revision)
-                journal = self._write_publication_intent(admin, draft, revision)
-                try:
-                    advance_generation(admin)
-                except OSError:
-                    # The live files and index have not been touched.
-                    journal.unlink()
-                    raise
+                journal = self._write_publication_intent(
+                    admin, {"base": draft.base, "revision": revision, "branch": draft.branch}
+                )
                 try:
                     _local_git(root, "read-tree", "-m", "-u", draft.base, revision)
                     command("commit")
@@ -915,9 +930,14 @@ class GitBackend:
             changes, _ = _parse_name_status_tokens(diff.split("\0"))
             if not changes:
                 return draft.base, []
-            for change in changes:
-                if change.status == "T":
-                    change.status = "M"
+            # A Git directory may have been relocated into a touched path
+            # since the owner edited the draft. Recheck under the writer lock.
+            live = FileSystem(root)
+            with live.git_metadata_snapshot():
+                for change in changes:
+                    live._resolve_path(change.path)
+                    if change.status == "T":
+                        change.status = "M"
             touched = {change.path for change in changes}
             status = _local_git(
                 root, "status", "--porcelain=v1", "-z", "--no-renames",
@@ -1069,32 +1089,165 @@ class GitBackend:
             self.check_publication_state()
             return self._pull(remote, branch, recursive)
 
-    def _pull(self, remote: str, branch: str, recursive: bool) -> PullResult:
-        # Snapshot HEAD before pulling so we can diff afterwards
-        head_before_result = self._run(["git", "rev-parse", "HEAD"])
-        old_head = (
-            head_before_result.stdout.strip()
-            if head_before_result.returncode == 0
-            else None
+    def _pull_head(self) -> str:
+        result = self._run(["git", "rev-parse", "--verify", "-q", "HEAD"])
+        return result.stdout.strip()
+
+    @staticmethod
+    def _pull_in_progress(root: Path, admin: Path) -> bool:
+        markers = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+                   "rebase-apply", "sequencer")
+        return any((admin / name).exists() for name in markers) or bool(
+            _local_git(root, "ls-files", "--unmerged", "-z")
         )
 
-        pull_args = ["pull", remote, branch]
-        if recursive:
-            pull_args.append("--recurse-submodules")
+    def _submodules_updated(self) -> bool:
+        # foreach enumerates populated checkouts at all depths, including
+        # locally inactive ones. NUL separators preserve arbitrary paths.
+        try:
+            rows = _local_git(
+                self.content_dir, "submodule", "foreach", "--quiet", "--recursive",
+                r'printf "%s\0%s\0%s\0" "$toplevel" "$sm_path" "$sha1"',
+            ).split("\0")[:-1]
+            inactive = set()
+            for parent, name, expected in zip(rows[::3], rows[1::3], rows[2::3], strict=True):
+                module = Path(parent) / name
+                if inactive.intersection(module.parents):
+                    continue
+                status = _local_git(Path(parent), "--literal-pathspecs", "submodule", "status",
+                                    "--", name)
+                if status.startswith("-"):  # deliberately inactive in this worktree
+                    inactive.add(module)
+                    continue
+                admin = Path(_local_git(module, "rev-parse", "--absolute-git-dir").rstrip("\n"))
+                if self._pull_in_progress(module, admin):
+                    return False
+                # Native pull --rebase may leave local commits on top of the gitlink.
+                _local_git(module, "merge-base", "--is-ancestor", expected, "HEAD")
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return True
 
-        result = self._run_remote(pull_args, remote)
-        if result.returncode != 0:
-            error = _network_error("pull", result.stderr or "")
+    def _failure_snapshot(self) -> tuple | None:
+        """Recognize an unchanged checkout after a synchronous local Git refusal.
+
+        Check actual filesystem identities even for clean tracked files: Git
+        filters can map different working bytes to the same index object. Include
+        ignored files, which Git may replace. Nested worktrees and sparse or
+        assume-unchanged entries need manual verification after a failed update.
+        """
+        root = self.content_dir
+        index = _local_git(root, "ls-files", "-v", "--stage", "-z")
+        paths = set()
+        for entry in index.split("\0"):
+            if not entry:
+                continue
+            if not entry.startswith("H ") or entry.startswith("H 160000 "):
+                return None
+            paths.add(entry.split("\t", 1)[1])
+        status = _local_git(
+            root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+            "--ignored=traditional", "--ignore-submodules=none",
+        )
+        paths.update(record[3:] for record in status.split("\0") if record)
+        identities = {}
+        for path in paths:
+            try:
+                info = (root / path).lstat()
+            except FileNotFoundError:
+                identities[path] = None
+                continue
+            except OSError:
+                return None
+            # A nested, untracked repository or a collapsed ignored directory
+            # cannot be certified from the directory's timestamps.
+            if stat.S_ISDIR(info.st_mode):
+                return None
+            identities[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                                info.st_ctime_ns, info.st_mtime_ns)
+        return index, status, identities
+
+    def _ordinary_tracking_is_current(self, remote: str, branch: str, revision: str) -> bool:
+        # Dry/preview fetches must preserve the old tracking reflog for a real
+        # pull --rebase. Only skip the native pull when its ordinary mapping
+        # already points at the selected revision. Delegate nonstandard fetch
+        # policies (including pruning) and recursive repositories to Git.
+        if (self.content_dir / ".gitmodules").exists():
+            return False
+        refmap = self._run(["git", "config", "--get-all", f"remote.{remote}.fetch"])
+        if refmap.stdout.splitlines() != [f"+refs/heads/*:refs/remotes/{remote}/*"]:
+            return False
+        policy = self._run(["git", "config", "--get-regexp",
+                            r"^(fetch\.(prune|prunetags|recursesubmodules)|"
+                            r"submodule\.recurse|remote\..*\.(prune|prunetags))$"])
+        if policy.returncode != 1:  # any configured override, or unreadable config
+            return False
+        ref = f"refs/remotes/{remote}/{branch.removeprefix('refs/heads/')}"
+        tracked = self._run(["git", "rev-parse", "--verify", "--end-of-options", ref])
+        return tracked.returncode == 0 and tracked.stdout.strip() == revision
+
+    def _pull(self, remote: str, branch: str, recursive: bool) -> PullResult:
+        admin = self._admin_dir()
+        if self._pull_in_progress(self.content_dir, admin):
+            return PullResult(
+                success=False, message="Finish the existing Git operation before sync."
+            )
+        old_head = self._pull_head()
+        current_branch = self._run(["git", "symbolic-ref", "-q", "HEAD"]).stdout.strip()
+        recursion = ["--recurse-submodules"] if recursive else []
+        # Fetch the parent objects without altering the tracking ref that Git
+        # uses to find the original fork point for a rebase. A checkout-local
+        # scratch ref also avoids racing unrelated writers of FETCH_HEAD.
+        ref = "refs/worktree/stash-mcp/prefetch"
+        fetched = self._run_remote([
+            "fetch", "--refmap=", "--no-write-fetch-head", "--no-recurse-submodules",
+            "--", remote, f"+{branch}:{ref}",
+        ], remote)
+        if fetched.returncode:
+            return PullResult(success=False, message=_network_error("pull", fetched.stderr))
+        try:
+            revision = _local_git(
+                self.content_dir, "rev-parse", "--verify", ref + "^{commit}"
+            ).strip()
+        finally:
+            _local_git(self.content_dir, "update-ref", "-d", ref)
+        if (old_head == revision and not recursive
+                and self._ordinary_tracking_is_current(remote, branch, revision)):
+            return PullResult(success=True, message="Already up to date.")
+
+        configured = self._run(["git", "config", "--bool", "--get", "submodule.recurse"])
+        updates_submodules = recursive or configured.stdout.strip() == "true"
+        before = self._failure_snapshot()
+        journal = self._write_publication_intent(admin, {
+            "operation": "pull", "base": old_head, "branch": current_branch,
+            "revision": revision, "recursive": updates_submodules,
+        })
+        # Keep the original remote and refspec: native pull rechecks the ref
+        # and applies the configured merge/rebase, fork point and submodule
+        # policies. The remote may have advanced since the preparatory fetch.
+        result = self._run_remote(["pull", *recursion, "--", remote, branch], remote)
+        new_head = self._pull_head()
+        in_progress = self._pull_in_progress(self.content_dir, admin)
+        if not result.returncode and updates_submodules and not self._submodules_updated():
+            in_progress = True
+        if result.returncode or in_progress:
+            error = _network_error("pull", result.stderr) if result.returncode else (
+                "Git pull left an unfinished checkout, merge, rebase or submodule update."
+            )
+            branch_after = self._run(["git", "symbolic-ref", "-q", "HEAD"]).stdout.strip()
+            # A killed Git parent can leave a checkout subprocess running.
+            # Only clear refusals from a normally exited command.
+            if (
+                0 < result.returncode <= 128
+                and before is not None and not in_progress and old_head == new_head
+                and current_branch == branch_after and before == self._failure_snapshot()
+            ):
+                journal.unlink()
+            else:
+                error += f" Checkout needs recovery. Inspect {journal} before resuming."
             logger.warning("%s", error)
             return PullResult(success=False, message=error)
-
-        # Determine which files changed
-        head_after_result = self._run(["git", "rev-parse", "HEAD"])
-        new_head = (
-            head_after_result.stdout.strip()
-            if head_after_result.returncode == 0
-            else None
-        )
+        journal.unlink()
 
         added: list[str] = []
         modified: list[str] = []

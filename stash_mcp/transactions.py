@@ -166,7 +166,12 @@ class TransactionManager:
             if self._pause_sync:
                 self._pause_sync()
             self._draft = await asyncio.to_thread(self.git.create_draft)
-            self._draft_fs = FileSystem(self._draft.path, include_patterns=self.fs.include_patterns)
+            # The clone contains committed files. Its live checkout can also
+            # have local Git directory pointers that reserve some of those paths.
+            self._draft_fs = FileSystem(
+                self._draft.path, include_patterns=self.fs.include_patterns,
+                protected_checkout=self.fs,
+            )
             previous = self._publications.get(owner)
             if previous:
                 previous.implicit_retry = False
@@ -354,6 +359,9 @@ class TransactionManager:
 
     def _resolve_path(self, relative_path: str):
         return self.current_filesystem()._resolve_path(relative_path)
+
+    def git_metadata_snapshot(self):
+        return self.current_filesystem().git_metadata_snapshot()
 
     def read_file(self, path: str) -> str:
         return self.current_filesystem().read_file(path)

@@ -12,6 +12,7 @@ import math
 import pickle
 import re
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -25,7 +26,8 @@ from .embedders import (
     is_onnx_model,
     onnx_model_name,
 )
-from .filesystem import FileSystem
+from .filesystem import ContentLayoutChangedError, FileSystem
+from .publication_guard import LiveReadGuard, PublicationInProgressError
 from .search_probes import QUESTION_PROBES, TEXT_PROBES
 
 logger = logging.getLogger(__name__)
@@ -1267,6 +1269,8 @@ class SearchEngine:
         self._embedder = None
         self._filesystem = filesystem if filesystem is not None else FileSystem(content_dir)
         self._git_backend = git_backend
+        self.index_read_guard: LiveReadGuard | None = None
+        self.index_shutdown: asyncio.Event | None = None
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
         self.heading_context = heading_context
@@ -1574,7 +1578,42 @@ class SearchEngine:
             logger.warning(f"Contextual retrieval failed: {e}")
             return None
 
-    async def build_index(self, file_paths: list[str]) -> int:
+    async def _read_index_input(self, reader, *args, **kwargs):
+        """Return local input only after verifying its Git layout and checkout generation."""
+        def checked():
+            guard = self.index_read_guard.read() if self.index_read_guard else nullcontext()
+            with guard, self._filesystem.git_metadata_snapshot():
+                return reader(*args, **kwargs)
+
+        while True:
+            try:
+                return await asyncio.to_thread(checked)
+            except (PublicationInProgressError, ContentLayoutChangedError):
+                # Never turn a refused read into an empty document or an eviction.
+                if self.index_shutdown is not None and self.index_shutdown.is_set():
+                    raise
+                await asyncio.sleep(0.25)
+
+    async def _index_inputs(self, paths: list[str]):
+        def read_batch(start: int):
+            batch = []
+            characters = 0
+            for path in paths[start:start + 32]:
+                content = self._filesystem.try_read_text(path, discoverable_only=True)
+                batch.append((path, content))
+                characters += len(content) if content is not None else 0
+                if characters >= 1024 * 1024:
+                    break  # A large file can be read individually.
+            return batch
+
+        start = 0
+        while start < len(paths):
+            batch = await self._read_index_input(read_batch, start)
+            for entry in batch:
+                yield entry
+            start += len(batch)
+
+    async def build_index(self, file_paths: list[str] | None = None) -> int:
         """Reconcile the index against a complete list of discovered files.
 
         Retain matching chunks and evict entries missing from discovery.
@@ -1582,12 +1621,14 @@ class SearchEngine:
         lock queues incremental changes behind the reconciliation.
 
         Args:
-            file_paths: List of relative file paths to index.
+            file_paths: Relative paths to index; by default discover the current files.
 
         Returns:
             Total number of chunks indexed.
         """
         async with self._lock:
+            if file_paths is None:
+                file_paths = await self._read_index_input(self._filesystem.list_all_files)
             return await self._build_index_locked(file_paths)
 
     async def _build_index_locked(self, file_paths: list[str], *, force: bool = False) -> int:
@@ -1609,13 +1650,8 @@ class SearchEngine:
 
             total = 0
             changed_since_save = 0
-            for path in file_paths:
-                # Read the lexical path through the same confined reader used
-                # for edits. A file may have disappeared since enumeration.
+            async for path, content in self._index_inputs(file_paths):
                 key = _normalize_path(path)
-                content = await asyncio.to_thread(
-                    self._filesystem.try_read_text, path, discoverable_only=True
-                )
                 if content is None or "\x00" in content:
                     # Only evict what the index knows: scanning every cached
                     # chunk for each never-indexed binary file is quadratic.
@@ -1650,11 +1686,21 @@ class SearchEngine:
 
     async def _save_locked(self) -> None:
         """Persist one consistent state while all index mutations are serialized."""
-        await self.store.save_async()
-        await self.meta.save_async(self.index_dir / "index_meta.json")
-        if self.hybrid_enabled and self.bm25_store.dirty:
-            await asyncio.to_thread(self.bm25_store.rebuild, self.store._metadata)
-            await self.bm25_store.save_async()
+        async def persist():
+            await self.store.save_async()
+            await self.meta.save_async(self.index_dir / "index_meta.json")
+            if self.hybrid_enabled and self.bm25_store.dirty:
+                await asyncio.to_thread(self.bm25_store.rebuild, self.store._metadata)
+                await self.bm25_store.save_async()
+
+        # Shutdown can cancel startup while a worker thread is writing. Keep
+        # the index lock until that save finishes before allowing another writer.
+        saving = asyncio.create_task(persist())
+        try:
+            await asyncio.shield(saving)
+        except asyncio.CancelledError:
+            await saving
+            raise
 
     def _remove_files_locked(self, keys: set[str]) -> None:
         if self.store.remove_by_files(keys):
@@ -1826,13 +1872,15 @@ class SearchEngine:
 
     async def _refresh_file_locked(self, path: str, content: str | None = None) -> int:
         key = _normalize_path(path)
-        current = await asyncio.to_thread(
+        current = await self._read_index_input(
             self._filesystem.try_read_text, path, discoverable_only=True
         )
         if current is None or "\x00" in current:
             self._remove_files_locked({key})
             return 0
-        return await self._index_file_locked(key, current if content is None else content)
+        if content is None or self.index_read_guard is not None:
+            content = current
+        return await self._index_file_locked(key, content)
 
     async def remove_file(self, relative_path: str) -> None:
         """Remove a file and its persisted hash from the index."""
@@ -1843,30 +1891,34 @@ class SearchEngine:
     async def move_file_index(self, old_path: str, new_path: str) -> None:
         """Evict the old path and evaluate the new path under its current visibility rules."""
         async with self._lock:
-            self._remove_files_locked({_normalize_path(old_path)})
             await self._refresh_file_locked(new_path)
+            if _normalize_path(old_path) != _normalize_path(new_path):
+                self._remove_files_locked({_normalize_path(old_path)})
             await self._save_locked()
 
     def _stale_paths(self, hashes: dict[str, str]) -> set[str]:
         """Find cached documents whose current visibility or content has changed."""
-        stale = set()
-        for path, digest in hashes.items():
-            resolved = self._filesystem._discoverable_file_path(path)
-            if resolved is None:
-                stale.add(path)
-                continue
-            try:
-                st = resolved.stat()
-            except OSError:
-                stale.add(path)
-                continue
-            version = (digest, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-            if self._verified_files.get(path) != version:
-                text = self._filesystem.try_read_text(path, discoverable_only=True)
-                if text is None or _content_hash(text) != digest:
+        with self._filesystem.git_metadata_snapshot():
+            stale = set()
+            for path, digest in hashes.items():
+                resolved = self._filesystem._discoverable_file_path(path)
+                if resolved is None:
                     stale.add(path)
                     continue
-                self._verified_files[path] = version
+                try:
+                    st = resolved.stat()
+                except OSError:
+                    stale.add(path)
+                    continue
+                version = (
+                    digest, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                )
+                if self._verified_files.get(path) != version:
+                    text = self._filesystem.try_read_text(path, discoverable_only=True)
+                    if text is None or _content_hash(text) != digest:
+                        stale.add(path)
+                        continue
+                    self._verified_files[path] = version
         return stale
 
     async def _evict_stale_locked(self, hashes: dict[str, str]) -> bool:
@@ -2353,7 +2405,7 @@ class SearchEngine:
     async def reindex(self) -> int:
         """Re-embed every file currently discoverable in the content store."""
         async with self._lock:
-            file_paths = await asyncio.to_thread(self._filesystem.list_all_files)
+            file_paths = await self._read_index_input(self._filesystem.list_all_files)
             return await self._build_index_locked(file_paths, force=True)
 
     @property

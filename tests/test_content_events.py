@@ -1,6 +1,8 @@
 """Search updates through the stdio and HTTP entry points."""
 
+import asyncio
 import hashlib
+import threading
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
@@ -9,6 +11,64 @@ from fastmcp import Client, FastMCP
 
 from stash_mcp import main, server
 from stash_mcp.config import Config
+
+
+@pytest.mark.parametrize("transport", ["http", "stdio"])
+async def test_tracked_startup_defers_provider_input_while_checkout_is_busy(
+    tmp_path, monkeypatch, transport,
+):
+    from stash_mcp.publication_guard import LiveReadGuard
+    from stash_mcp.search import SearchEngine
+
+    root = tmp_path / "content"
+    root.mkdir()
+    (root / "notes.md").write_text("Published notes")
+    admin = tmp_path / "admin"
+    admin.mkdir()
+    guard = LiveReadGuard(admin)
+    observed = threading.Event()
+    start_read = guard.start_read
+
+    def record_attempt():
+        observed.set()
+        return start_read()
+
+    monkeypatch.setattr(guard, "start_read", record_attempt)
+    git = Mock()
+    git.live_read_guard.return_value = guard
+    embed = AsyncMock(side_effect=lambda texts: [[1.0] for _ in texts])
+    engine = SearchEngine(root, tmp_path / "index", embed_fn=embed)
+    monkeypatch.setattr(Config, "CONTENT_DIR", root)
+    monkeypatch.setattr(Config, "READ_ONLY", True)
+    monkeypatch.setattr(Config, "METRICS_ENABLED", False)
+    module = main if transport == "http" else server
+    monkeypatch.setattr(module, "_create_git_backend", lambda: git)
+    monkeypatch.setattr(module, "_create_search_engine", lambda *args: engine)
+    journal = admin / "stash-publication.json"
+    journal.write_text("{}")
+
+    async with asyncio.timeout(5):
+        if transport == "http":
+            app = main.create_app()
+            async with app.router.lifespan_context(app):
+                assert await asyncio.to_thread(observed.wait, 3)
+                embed.assert_not_awaited()
+            # A durable journal does not keep HTTP shutdown waiting on indexing.
+            assert not engine.ready
+        else:
+            stdio = AsyncMock()
+            monkeypatch.setattr(FastMCP, "run_stdio_async", stdio)
+            running = asyncio.create_task(server.main())
+            try:
+                assert await asyncio.to_thread(observed.wait, 3)
+                embed.assert_not_awaited()
+                journal.unlink()
+                await running
+            finally:
+                running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
+            assert engine.ready
+            stdio.assert_awaited_once()
 
 
 async def test_stdio_indexes_changes_and_finishes_updates_at_shutdown(tmp_path, monkeypatch):
@@ -33,7 +93,7 @@ async def test_stdio_indexes_changes_and_finishes_updates_at_shutdown(tmp_path, 
     await server.main()
 
     assert engine.method_calls == [
-        call.build_index([]),
+        call.build_index(),
         call.index_file("a.md"),
         call.index_file("a.md"),
         call.move_file_index("a.md", "b.md"),

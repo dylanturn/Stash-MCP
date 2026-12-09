@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import subprocess
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -674,6 +675,32 @@ class TestAPIWithoutSearch:
 
 
 class TestMCPSearchTool:
+
+    async def test_search_uses_current_visibility_after_calibration(self, tmp_path, monkeypatch):
+        from fastmcp import Client
+
+        from stash_mcp.filesystem import FileSystem
+        from stash_mcp.mcp_server import create_mcp_server
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file("catalog/note.md", "Catalog documentation")
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        await engine.build_index(fs.list_all_files())
+
+        async def calibrate(_kind):
+            # The checkout's layout changed while waiting for a search provider.
+            subprocess.run(
+                ["git", "init", "-q", "--separate-git-dir", fs.content_dir / "catalog",
+                 fs.content_dir], check=True,
+            )
+            return None
+
+        monkeypatch.setattr(engine, "noise_floor", calibrate)
+        async with Client(create_mcp_server(fs, search_engine=engine)) as client:
+            result = await client.call_tool("search_content", {"query": "documentation"})
+            assert result.content[0].text == "No results found."
 
     async def test_search_tool_registered_when_engine_present(self):
         """Test that search_content tool is registered when engine is given."""
@@ -2061,6 +2088,145 @@ class TestNormalizePath:
 
 
 class TestSearchVisibility:
+    @pytest.mark.parametrize("can_retry", [False, True])
+    async def test_index_retries_only_changing_layouts(self, tmp_path, monkeypatch, can_retry):
+        from stash_mcp.filesystem import FileSystem, InvalidPathError
+        from stash_mcp.git_metadata import GitLayoutChangedError, GitLayoutError
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file("guide.md", "Public notes")
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        current = fs._metadata._current
+
+        def first_read():
+            monkeypatch.setattr(fs._metadata, "_current", current)
+            if can_retry:
+                raise GitLayoutChangedError("Layout changed")
+            raise GitLayoutError("Invalid metadata pointer")
+
+        monkeypatch.setattr(fs._metadata, "_current", first_read)
+        async with asyncio.timeout(3):
+            if can_retry:
+                assert await engine.build_index() == 1
+            else:
+                with pytest.raises(InvalidPathError, match="Invalid metadata pointer"):
+                    await engine.build_index()
+
+    @pytest.mark.parametrize("operation", ["startup", "reindex", "incremental", "move"])
+    async def test_embeddings_only_receive_verified_checkout_bytes(
+        self, tmp_path, monkeypatch, operation,
+    ):
+        from stash_mcp.filesystem import FileSystem
+        from stash_mcp.publication_guard import LiveReadGuard, advance_generation
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file("note.md", "Earlier notes")
+        admin = tmp_path / "admin"
+        admin.mkdir()
+        inputs = []
+
+        async def embed(texts):
+            inputs.extend(texts)
+            return await mock_embed(texts)
+
+        engine = SearchEngine(fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=embed)
+        engine.index_read_guard = LiveReadGuard(admin)
+        read = fs.try_read_text
+
+        def finish_update(path, **kwargs):
+            text = read(path, **kwargs)
+            if text == "Earlier notes":
+                advance_generation(admin)
+                fs.write_file(path, "Published notes")
+            return text
+
+        monkeypatch.setattr(fs, "try_read_text", finish_update)
+        if operation == "startup":
+            await engine.build_index()
+        elif operation == "reindex":
+            await engine.reindex()
+        elif operation == "incremental":
+            await engine.index_file("note.md", content="Previously supplied notes")
+        else:
+            await engine.move_file_index("old.md", "note.md")
+        assert inputs and all("Published notes" in text for text in inputs)
+        assert set(engine.meta.file_hashes) == {"note.md"}
+
+    async def test_discovery_retries_after_a_checkout_change(self, tmp_path, monkeypatch):
+        from stash_mcp.filesystem import FileSystem
+        from stash_mcp.publication_guard import LiveReadGuard, advance_generation
+
+        fs = FileSystem(tmp_path / "content")
+        fs.write_file("old.md", "Old notes")
+        admin = tmp_path / "admin"
+        admin.mkdir()
+        engine = SearchEngine(
+            fs.content_dir, tmp_path / "index", filesystem=fs, embed_fn=mock_embed,
+        )
+        engine.index_read_guard = LiveReadGuard(admin)
+        discover = fs.list_all_files
+
+        def finish_update():
+            paths = discover()
+            if paths == ["old.md"]:
+                advance_generation(admin)
+                fs.move_file("old.md", "published.md")
+            return paths
+
+        monkeypatch.setattr(fs, "list_all_files", finish_update)
+        await engine.build_index()
+        assert engine.ready and set(engine.meta.file_hashes) == {"published.md"}
+
+    async def test_relocated_git_directory_is_evicted_from_live_and_saved_search(
+        self, tmp_path, monkeypatch,
+    ):
+        from unittest.mock import AsyncMock
+
+        from stash_mcp.filesystem import FileSystem
+
+        content = tmp_path / "content"
+        index = tmp_path / "index"
+        fs = FileSystem(content)
+        fs.write_file("guide.md", "Search notes for the public guide")
+        fs.write_file("catalog/note.md", "Search notes for the old catalog")
+        engine = SearchEngine(content, index, filesystem=fs, embed_fn=mock_embed)
+        await engine.build_index(fs.list_all_files())
+        assert {hit.file_path for hit in await engine.search("notes")} == {
+            "guide.md", "catalog/note.md",
+        }
+
+        # A second worker already has the old persisted rows in memory.
+        restarted = SearchEngine(content, index, filesystem=fs, embed_fn=mock_embed)
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def wait_for_change(_query, documents):
+            entered.set()
+            await resume.wait()
+            return [1.0] * len(documents)
+
+        monkeypatch.setattr(engine, "rerank_enabled", True)
+        monkeypatch.setattr(engine, "rerank_margin", 0)
+        monkeypatch.setattr(engine, "_reranker", AsyncMock(rerank=wait_for_change))
+        async with asyncio.timeout(5):
+            pending = asyncio.create_task(engine.search("notes"))
+            try:
+                await entered.wait()
+                subprocess.run(
+                    ["git", "init", "-q", "--separate-git-dir", content / "catalog", content],
+                    check=True,
+                )
+            finally:
+                resume.set()
+            assert [hit.file_path for hit in await pending] == ["guide.md"]
+
+        assert [hit.file_path for hit in await engine.search("notes")] == ["guide.md"]
+        # Even an older enumeration supplied to the rebuild cannot revive a row.
+        await restarted.build_index(["guide.md", "catalog/note.md"])
+        assert [hit.file_path for hit in await restarted.search("notes")] == ["guide.md"]
+        assert set(restarted.meta.file_hashes) == {"guide.md"}
+
     async def test_restart_reconciles_cached_rows_before_serving_them(self, tmp_path):
         from stash_mcp.filesystem import FileSystem
 

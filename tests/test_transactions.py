@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from stash_mcp.filesystem import FileSystem
+from stash_mcp.filesystem import FileSystem, InvalidPathError
 from stash_mcp.transactions import TransactionError, TransactionManager, session_key
 
 # ---------------------------------------------------------------------------
@@ -46,6 +46,30 @@ def _make_tm(tmpdir: Path) -> tuple[TransactionManager, FileSystem]:
     fs = FileSystem(tmpdir)
     git = GitBackend(tmpdir)
     return TransactionManager(fs, git), fs
+
+
+async def test_draft_respects_live_git_layout_changes_before_publication(tmp_path):
+    tm, live = _make_tm(tmp_path)
+    path = "archive/notes.txt"
+    live.write_file(path, "original")
+    tm.git.commit("Add an archive note")
+    transaction_id = await tm.start_transaction("owner", 30, 1)
+    try:
+        with patch("stash_mcp.transactions._get_current_session_id", return_value="owner"):
+            tm.write_file(path, "pending")
+            # The operator designates an existing directory as Git storage.
+            # Its new pointer exists only in the live checkout.
+            subprocess.run(
+                ["git", "init", "-q", "--separate-git-dir", str(tmp_path / "archive"),
+                 str(tmp_path / "nested")], check=True, capture_output=True,
+            )
+            with pytest.raises(InvalidPathError):
+                tm.read_file(path)
+            with pytest.raises(TransactionError, match="private draft is still open"):
+                await tm.end_transaction("owner", "Update note", transaction_id=transaction_id)
+        assert (tmp_path / path).read_text() == "original"
+    finally:
+        await tm.abort_transaction("owner", transaction_id)
 
 
 # ---------------------------------------------------------------------------

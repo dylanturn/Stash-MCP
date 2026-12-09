@@ -20,6 +20,7 @@ from .filesystem import (
     FileSystemError,
     InvalidPathError,
 )
+from .http_writes import guard_content_writes
 from .mcp_server import MIME_TYPES
 from .metrics import get_metrics
 
@@ -82,7 +83,7 @@ def add_bearer_cors(app: FastAPI, origins: tuple[str, ...]) -> None:
 
 def create_api(
     filesystem: FileSystem, lifespan=None, search_engine=None, *, emit_event=emit,
-    public_origin: str | None = None, mcp_only: bool = False,
+    public_origin: str | None = None, mcp_only: bool = False, guard_write=guard_content_writes(),
 ) -> FastAPI:
     """Create FastAPI application.
 
@@ -90,6 +91,7 @@ def create_api(
         filesystem: Filesystem instance
         lifespan: Optional lifespan context manager for the app
         search_engine: Optional SearchEngine instance for semantic search
+        guard_write: Decorator for serializing validated live content mutations
 
     Returns:
         FastAPI application
@@ -216,7 +218,8 @@ def create_api(
     @app.get("/api/tree", response_model=TreeNode)
     async def get_tree():
         """Get full directory tree for sidebar navigation."""
-        return _build_tree()
+        with filesystem.git_metadata_snapshot():
+            return _build_tree()
 
     @app.get("/api/content", response_model=ContentList)
     async def list_content(
@@ -232,36 +235,37 @@ def create_api(
             file_type: Filter by file extension (e.g. ".md", ".txt")
         """
         try:
-            items = []
-            if recursive:
-                # List all files recursively
-                for file_path in filesystem.list_all_files(path):
-                    if file_type and not file_path.endswith(file_type):
-                        continue
-                    items.append(
-                        ContentItem(
-                            path=file_path,
-                            is_directory=False,
-                            mime_type=_get_mime_type(file_path),
-                            updated_at=_get_updated_at(file_path),
+            with filesystem.git_metadata_snapshot():
+                items = []
+                if recursive:
+                    # List all files recursively
+                    for file_path in filesystem.list_all_files(path):
+                        if file_type and not file_path.endswith(file_type):
+                            continue
+                        items.append(
+                            ContentItem(
+                                path=file_path,
+                                is_directory=False,
+                                mime_type=_get_mime_type(file_path),
+                                updated_at=_get_updated_at(file_path),
+                            )
                         )
-                    )
-            else:
-                # List directory contents (shallow)
-                for name, is_dir in filesystem.list_files(path):
-                    item_path = f"{path}/{name}" if path else name
-                    if file_type and not is_dir and not name.endswith(file_type):
-                        continue
-                    items.append(
-                        ContentItem(
-                            path=item_path,
-                            is_directory=is_dir,
-                            mime_type=_get_mime_type(item_path) if not is_dir else None,
-                            updated_at=_get_updated_at(item_path) if not is_dir else None,
+                else:
+                    # List directory contents (shallow)
+                    for name, is_dir in filesystem.list_files(path):
+                        item_path = f"{path}/{name}" if path else name
+                        if file_type and not is_dir and not name.endswith(file_type):
+                            continue
+                        items.append(
+                            ContentItem(
+                                path=item_path,
+                                is_directory=is_dir,
+                                mime_type=_get_mime_type(item_path) if not is_dir else None,
+                                updated_at=_get_updated_at(item_path) if not is_dir else None,
+                            )
                         )
-                    )
 
-            return ContentList(items=items)
+                return ContentList(items=items)
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Path not found")
         except InvalidPathError as e:
@@ -299,6 +303,7 @@ def create_api(
     )
 
     @content_writes.post("/{path:path}", status_code=201)
+    @guard_write
     async def create_content(path: str, data: ContentCreate):
         """Create a new content file. Returns 409 if file already exists."""
         try:
@@ -319,6 +324,7 @@ def create_api(
             raise HTTPException(status_code=500, detail="Internal server error")
 
     @content_writes.put("/{path:path}")
+    @guard_write
     async def update_content(path: str, data: ContentCreate):
         """Update an existing content file (also allows creation)."""
         try:
@@ -333,6 +339,7 @@ def create_api(
             raise HTTPException(status_code=500, detail="Internal server error")
 
     @content_writes.delete("/{path:path}")
+    @guard_write
     async def delete_content(path: str):
         """Delete content file."""
         try:
@@ -348,6 +355,7 @@ def create_api(
             raise HTTPException(status_code=500, detail="Internal server error")
 
     @content_writes.patch("/{path:path}")
+    @guard_write
     async def move_content(path: str, data: ContentMove):
         """Move or rename a content file."""
         try:
