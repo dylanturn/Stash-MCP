@@ -7,11 +7,13 @@ from urllib.parse import urlencode, urlsplit
 from fastapi import APIRouter, FastAPI
 from starlette._utils import get_route_path
 from starlette.datastructures import Headers, MutableHeaders
-from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .api import add_bearer_cors
+from .api_keys import API_KEY_PREFIX, APIKeyStore
+from .api_keys_http import MCP_PATHS, MCPKeyAuth, bearer_value
 from .oauth_bearer import (
     BearerVerifier,
     InsufficientScope,
@@ -71,6 +73,7 @@ class OAuthHTTPMiddleware:
         browser: BrowserOIDC,
         verifier: BearerVerifier,
         stateful: bool,
+        keys: MCPKeyAuth | None = None,
     ):
         self.app = app
         self.settings = settings
@@ -78,6 +81,7 @@ class OAuthHTTPMiddleware:
         self.verifier = verifier
         self.sessions = BoundMCPSessions(settings.session_secret)
         self.stateful = stateful
+        self.keys = keys
         self.challenge_url = settings.public_base_url + _METADATA + "/mcp"
         public = urlsplit(settings.public_base_url)
         self.hosts = {public.netloc}
@@ -140,12 +144,22 @@ class OAuthHTTPMiddleware:
         is_mcp = path == "/mcp" or path.startswith("/mcp/")
         authorization = headers.getlist("authorization")
         if authorization:
-            fields = authorization[0].split()
-            if len(authorization) != 1 or len(fields) != 2 or fields[0].lower() != "bearer":
+            token = bearer_value(authorization)
+            if token is None:
+                response = self.challenge("invalid_token")
+            elif token.startswith(API_KEY_PREFIX):
+                if self.keys is not None and path in MCP_PATHS:
+                    await self.keys.handle(
+                        token, self.app, scope, receive, send_private,
+                        invalid_challenge=bearer_challenge(
+                            self.challenge_url, error="invalid_token", scopes=self.settings.scopes
+                        ),
+                    )
+                    return
                 response = self.challenge("invalid_token")
             else:
                 try:
-                    principal = await self.verifier.verify(fields[1])
+                    principal = await self.verifier.verify(token)
                 except InvalidBearerToken:
                     response = self.challenge("invalid_token")
                 except InsufficientScope:
@@ -207,6 +221,7 @@ def install_oauth(
     *,
     read_only: bool,
     allowed_origins: tuple[str, ...],
+    key_store: APIKeyStore | None = None,
 ) -> None:
     provider = OIDCProvider(settings.issuer)
     browser = BrowserOIDC(settings, provider)
@@ -231,6 +246,10 @@ def install_oauth(
 
     router = APIRouter(lifespan=oauth_lifespan)
     router.include_router(browser.router)
+    if key_store is not None:
+        from .api_keys_ui import build_key_router
+
+        router.include_router(build_key_router(browser, key_store))
     app.include_router(router)
     install_resource_metadata(
         app, settings.public_base_url + "/mcp", settings.issuer, settings.scopes
@@ -241,12 +260,6 @@ def install_oauth(
         browser=browser,
         verifier=verifier,
         stateful=not read_only,
+        keys=MCPKeyAuth(key_store, read_only=read_only) if key_store is not None else None,
     )
-    # Let browsers see bearer challenges and complete preflight before authentication.
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[settings.public_base_url, *allowed_origins],
-        allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
-        allow_headers=["*"],
-        expose_headers=["WWW-Authenticate", "Mcp-Session-Id", "MCP-Protocol-Version"],
-    )
+    add_bearer_cors(app, (settings.public_base_url, *allowed_origins))

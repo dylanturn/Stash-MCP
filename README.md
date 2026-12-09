@@ -27,7 +27,7 @@
 ## Features
 
 - **Centralized knowledge store** — One place to stash documentation, notes, specs, and reference material that any connected agent can access
-- **File-first design** — Files on disk are the source of truth. No database layer. Inspect, edit, or manage content directly on the filesystem
+- **File-first design** — Files on disk are the source of truth for content. Inspect, edit, or manage content directly on the filesystem
 - **MCP native** — Content is exposed as MCP resources (read path) and MCP tools (write path), so agents can both consume and update documentation
 - **Rich rendering** — Markdown with Mermaid diagrams, syntax-highlighted code, and a built-in OpenAPI viewer for `.json` specs
 - **Semantic search** *(opt-in)* — Vector-based search across all stashed content; local embeddings run on ONNX Runtime (no PyTorch/CUDA in the image), with pluggable remote providers
@@ -287,6 +287,59 @@ MCP clients discover the canonical resource URL `<public base URL>/mcp` and send
 - Point an OAuth-capable MCP client at `https://stash.example.org/mcp`. The initial unauthenticated request returns HTTP 401 with a `WWW-Authenticate` challenge. The public discovery document is `https://stash.example.org/.well-known/oauth-protected-resource/mcp`. REST clients send an API access token in the `Authorization: Bearer` header.
 - For a browser-based bearer client on another origin, add its exact HTTPS origin to `STASH_ALLOWED_ORIGINS`. Cookie-backed UI and REST requests use the canonical Stash origin.
 - Health probes can use `/api/health` without credentials. The Mermaid renderer shell and its two bundled scripts are also public and contain no stored documents. OpenAPI JSON requires authentication. The optional-auth deployment disables the framework's externally hosted interactive Swagger and ReDoc pages.
+
+### MCP API keys
+
+Set `STASH_MCP_API_KEYS_ENABLED=true` in the service environment or Compose `.env` file to accept API keys on `/mcp` and `/mcp/` over HTTPS. Each key can use the MCP tools and resources the server exposes.
+
+| API keys | OAuth | HTTP access |
+| --- | --- | --- |
+| Off | Off | Default unauthenticated service. |
+| Off | On | Browser sign-in and OAuth bearer tokens. |
+| On | Off | API keys for MCP and a public health probe. The browser UI and content REST routes are closed. |
+| On | On | MCP accepts API keys or OAuth tokens. The UI and REST API keep their OAuth authentication. |
+
+Signed-in users can create, list and revoke their own keys at `/ui/api-keys` when both options are on. The operator CLI can manage keys across all owners in either API-key mode.
+
+Terminate HTTPS at a reverse proxy, forward `Authorization`, `Mcp-Session-Id`, the original `Host` and `X-Forwarded-Proto: https`, and restrict `FORWARDED_ALLOW_IPS` to your trusted proxy peer. Keep the HTTP listener private. Apply Compose changes with `docker compose up -d --build`.
+
+**Issue a client key**
+
+Use the same service account and key store as the server. This example creates a 90-day key and captures its only plaintext copy in a private temporary file. The public ID and expiry appear separately on standard error. Locally installed servers can invoke `stash-mcp-keys` directly, including before starting the HTTP service.
+
+```bash
+key_file=$(mktemp)
+docker compose exec -T stash-mcp /app/.venv/bin/stash-mcp-keys create \
+  --name "CI agent" --days 90 > "$key_file"
+```
+
+Import the file's contents into your client's secret manager. Configure its MCP endpoint with an `Authorization: Bearer` header. This example initializes a session using the saved key and keeps the credential out of shell history and command-line arguments.
+
+```bash
+sed 's/^/Authorization: Bearer /' "$key_file" | \
+  curl --fail-with-body --silent --show-error --header @- \
+    --header 'Accept: application/json, text/event-stream' \
+    --header 'Content-Type: application/json' \
+    --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+      "protocolVersion":"2025-06-18","capabilities":{},
+      "clientInfo":{"name":"key-check","version":"1"}}}' \
+    https://stash.example.org/mcp
+rm -f "$key_file"
+```
+
+Keys default to 90 days and can be issued for 1–365 days. To rotate, create a replacement, switch the client to it and revoke the old public ID. Revocation blocks new requests immediately. An already open SSE connection checks revocation within five seconds. Keys remain valid independently of the owner's browser session and identity-provider account until expiration or revocation. When offboarding a user, supply the issuer's stable OIDC subject (the `sub` claim) to `list --subject` and revoke each active ID returned. This filter uses the exact `STASH_OAUTH_ISSUER` from the user's login. The unfiltered list includes every owner, including operator-issued keys.
+
+```bash
+docker compose exec -T stash-mcp /app/.venv/bin/stash-mcp-keys list
+docker compose exec -T stash-mcp /app/.venv/bin/stash-mcp-keys list --subject SUBJECT
+docker compose exec -T stash-mcp /app/.venv/bin/stash-mcp-keys revoke KEY_ID
+```
+
+**Persist the private key store**
+
+On POSIX hosts, including Linux containers, Stash keeps key verifiers and metadata in a private SQLite file outside the content tree. Compose mounts the dedicated `stash-mcp-keys` volume at `/data/.stash-mcp-keys`. Keep this volume physically separate from the content volume and retain it when replacing containers. A second bind mount of the key directory inside the served content tree would expose private key-store files. The key store stays writable when the content mount or `STASH_READ_ONLY` makes documents read-only.
+
+For a custom location, set `STASH_MCP_API_KEYS_DIR` to an absolute path outside the content tree on a local POSIX filesystem. Use the same directory for the operator CLI and the HTTP service. The service account must own the directory (mode `0700`) and its database (mode `0600`). A subdirectory of the default Compose volume stays persistent. Supply a private persistent mount when choosing a path elsewhere.
 
 ### Read-only mode
 
@@ -581,6 +634,8 @@ What is collected:
 | `STASH_CONTENT_ROOT` | `/data/content` | Content directory path |
 | `STASH_HOST` | `0.0.0.0` | Server host |
 | `STASH_PORT` | `8000` | Server port |
+| `STASH_MCP_API_KEYS_ENABLED` | `false` | Enable bearer API keys for HTTP MCP. Use `true` or `false`. |
+| `STASH_MCP_API_KEYS_DIR` | `.stash-mcp-keys` beside the content root | Absolute path to the private, persistent API key store. |
 | `STASH_OAUTH_ENABLED` | `false` | Enable HTTP OAuth/OIDC. Use `true` or `false`. |
 | `STASH_OAUTH_ISSUER` | — | Exact HTTPS OpenID Provider issuer, required when enabled. |
 | `STASH_OAUTH_PUBLIC_BASE_URL` | — | Public HTTPS Stash origin, required when enabled. |

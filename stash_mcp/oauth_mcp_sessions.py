@@ -4,6 +4,7 @@ import hmac
 import json
 import re
 import time
+from collections.abc import Awaitable, Callable
 
 import anyio
 from starlette.responses import JSONResponse
@@ -13,36 +14,68 @@ _HEADER = b"mcp-session-id"
 # MCP IDs consist of visible ASCII. The SDK currently issues 32-character UUIDs.
 _SESSION_ID = re.compile(rb"[!-~]{1,256}")
 _DIGEST_LENGTH = 64  # SHA-256 in hex
+_REVOCATION_INTERVAL = 5.0  # Seconds between checks on an idle API-key stream.
 
 
-async def _serve_until_expiry(
+async def _serve_while_authorized(
     app: ASGIApp,
     scope: Scope,
     receive: Receive,
     send: Send,
     expires_at: float,
+    is_active: Callable[[], Awaitable[bool]] | None,
 ) -> None:
-    """End an SSE response at expiry. Let an already authorized POST finish its work."""
+    """Close expired or revoked streams and let previously authorized POSTs finish."""
     streaming = False
     finished = False
-    expired = False
+    authorization_ended = False
     lock = anyio.Lock()
+
+    async def authorized() -> bool:
+        remaining = expires_at - time.time()
+        if remaining <= 0:
+            return False
+        if is_active is None:
+            return True
+        # API-key storage is shared across workers. A failed or stalled lookup
+        # cannot authorize another event, even if admission succeeded earlier.
+        try:
+            with anyio.fail_after(min(remaining, _REVOCATION_INTERVAL)):
+                active = await is_active()
+        except Exception:
+            return False
+        return active and time.time() < expires_at
+
     async with anyio.create_task_group() as timers:
         with anyio.CancelScope() as request_scope:
 
-            async def expire() -> None:
-                nonlocal finished, expired
-                await anyio.sleep(max(0, expires_at - time.time()))
+            async def stream_body(message: Message | None) -> bool:
+                """Check access and optionally send a body. Return whether the stream is open."""
+                nonlocal finished, authorization_ended
                 async with lock:
-                    if not finished:
-                        finished = True
-                        expired = True
-                        await send({"type": "http.response.body", "body": b""})
-                if scope["method"] == "GET":
+                    if finished:
+                        return False
+                    if not await authorized():
+                        authorization_ended = True
+                        message = {"type": "http.response.body", "body": b""}
+                    if message is not None:
+                        finished = not message.get("more_body", False)
+                        await send(message)
+                if authorization_ended and scope["method"] == "GET":
                     request_scope.cancel()  # Release the SDK's standalone event subscription.
+                return not finished
+
+            async def watch_authorization() -> None:
+                while True:
+                    delay = max(0, expires_at - time.time())
+                    await anyio.sleep(
+                        delay if is_active is None else min(delay, _REVOCATION_INTERVAL)
+                    )
+                    if not await stream_body(None):
+                        return
 
             async def send_limited(message: Message) -> None:
-                nonlocal streaming, finished, expired
+                nonlocal streaming
                 if message["type"] == "http.response.start":
                     streaming = any(
                         name.lower() == b"content-type"
@@ -51,23 +84,20 @@ async def _serve_until_expiry(
                     )
                     await send(message)
                     if streaming:
-                        timers.start_soon(expire)
+                        timers.start_soon(watch_authorization)
                 elif streaming and message["type"] == "http.response.body":
-                    async with lock:
-                        if finished:
-                            return
-                        if time.time() >= expires_at:
-                            expired = True
-                            message = {"type": "http.response.body", "body": b""}
-                        finished = not message.get("more_body", False)
-                        await send(message)
+                    await stream_body(message)
                 else:
                     await send(message)
 
             async def receive_while_active() -> Message:
                 message = await receive()
-                if message["type"] == "http.disconnect" and expired and scope["method"] == "POST":
-                    # ASGI servers report disconnect as soon as our expiry EOF is sent.
+                if (
+                    message["type"] == "http.disconnect"
+                    and authorization_ended
+                    and scope["method"] == "POST"
+                ):
+                    # ASGI servers report disconnect as soon as our EOF is sent.
                     # Leave the SDK's POST handler running until the tool call finishes.
                     await anyio.sleep_forever()
                 return message
@@ -100,9 +130,10 @@ class BoundMCPSessions:
         expires_at: float,
         client_id: str | None = None,
         stateful: bool = True,
+        is_active: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         if not stateful:
-            await _serve_until_expiry(app, scope, receive, send, expires_at)
+            await _serve_while_authorized(app, scope, receive, send, expires_at, is_active)
             return
 
         # A refreshed token for this subject and OAuth client keeps the handle.
@@ -155,4 +186,4 @@ class BoundMCPSessions:
                 message = {**message, "headers": headers}
             await send(message)
 
-        await _serve_until_expiry(app, scope, receive, send_bound, expires_at)
+        await _serve_while_authorized(app, scope, receive, send_bound, expires_at, is_active)
