@@ -7,7 +7,7 @@ services:
         SEARCH_EXTRA: search-openai
     container_name: stash-mcp
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./content:/data/content
       - ./stash-index:/data/stash-index

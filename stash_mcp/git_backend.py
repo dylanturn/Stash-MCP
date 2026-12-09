@@ -1,12 +1,14 @@
 """Git backend for Stash-MCP: blame, log, diff, and periodic pull operations."""
 
 import logging
+import os
 import re
 import shlex
 import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +234,85 @@ def _parse_author_string(author: str) -> tuple[str, str]:
     return author.strip(), ""
 
 
+# Git appends its credential operation (get/store/erase) to this snippet.
+# Only "get" needs a response. The variable is expanded by the shell's printf
+# builtin, keeping the secret out of the command line and repository config.
+_LEGACY_HELPER = "stash-credential-helper.sh"
+_TOKEN_ENV = "STASH_GIT_OPERATION_TOKEN"
+_TOKEN_HELPER = (
+    '!f() { test "$1" = get || return 0; repo=; '
+    'while IFS= read -r field; do case "$field" in path=*) repo=${field#path=};; esac; done; '
+    'if test "${repo%/}" = "$STASH_GIT_OPERATION_PATH"; then '
+    'printf "%s\\n" "username=x-access-token" "password=$STASH_GIT_OPERATION_TOKEN"; '
+    'fi; }; f'
+)
+
+
+def _git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in (
+        "STASH_GIT_SYNC_TOKEN", "STASH_GIT_CLONE_TOKEN", _TOKEN_ENV, "STASH_GIT_OPERATION_PATH",
+    ):
+        env.pop(key, None)
+    return env
+
+
+def _network_error(verb: str, diagnostics: str) -> str:
+    detail = diagnostics.strip()
+    lower = detail.lower()
+    if any(phrase in lower for phrase in (
+        "connect tunnel failed", "from proxy after connect", "proxy authentication",
+        "proxy connect", "tunnel connection failed",
+    )):
+        return f"Git {verb} failed at the network proxy: {detail}"
+    if any(phrase in lower for phrase in (
+        "authentication", "permission denied", "could not read username",
+        "403", "401", "invalid credentials",
+    )):
+        setting = "STASH_GIT_CLONE_TOKEN" if verb == "clone" else "STASH_GIT_SYNC_TOKEN"
+        return f"Git {verb} authentication failure: {detail}. Check your {setting}."
+    return f"Git {verb} failed: {detail}"
+
+
+def _check_remote_url(url: str) -> None:
+    if url.lower().startswith(("https://", "http://")):
+        parsed = urlsplit(url)
+        if parsed.username is not None or parsed.query or parsed.fragment:
+            raise RuntimeError(
+                "Use a clean HTTP(S) repository URL and configure credentials with "
+                "STASH_GIT_CLONE_TOKEN or STASH_GIT_SYNC_TOKEN."
+            )
+
+
+def _network_git(
+    args: list[str], *, cwd: Path, url: str, token: str | None, disable_helpers: bool = False,
+) -> subprocess.CompletedProcess:
+    """Supply a transient credential for this HTTPS repository and its HTTP endpoints."""
+    settings = ["-c", "credential.helper="] if disable_helpers else []
+    env = _git_env()
+    if token and url.lower().startswith("https://"):
+        if any(char in token for char in ("\n", "\r", "\0")):
+            raise ValueError("Git tokens cannot contain line breaks or NUL.")
+        # Reset inherited helpers for this URL so a user's credential store
+        # cannot persist our token when Git calls 'store' after authentication.
+        key = f"credential.{url}"
+        settings.extend([
+            "-c", f"{key}.helper=", "-c", f"{key}.useHttpPath=true",
+            "-c", f"{key}.helper={_TOKEN_HELPER}",
+        ])
+        # Git's URL-specific configuration also matches descendant paths.
+        # The helper compares the actual credential request to this repository.
+        env["STASH_GIT_OPERATION_PATH"] = unquote(urlsplit(url).path.strip("/"))
+        env[_TOKEN_ENV] = token
+    result = subprocess.run(
+        ["git", *settings, *args], cwd=cwd, env=env, capture_output=True, text=True
+    )
+    if token:
+        result.stderr = result.stderr.replace(token, "[redacted]")
+        result.stdout = result.stdout.replace(token, "[redacted]")
+    return result
+
+
 class GitBackend:
     """Wraps git CLI operations used by Stash-MCP."""
 
@@ -240,11 +321,26 @@ class GitBackend:
         content_dir: Path,
         sync_token: str | None = None,
         author_default: str = "stash-mcp <stash@local>",
+        credential_url: str | None = None,
     ) -> None:
         self.content_dir = content_dir
         self.author_default = author_default
-        if sync_token:
-            self._configure_credentials(sync_token)
+        self._sync_token = sync_token
+        self._credential_url = credential_url
+        removed = self.remove_legacy_credentials(content_dir)
+        # A gitfile, a nested content root or a relocated checkout can still
+        # inherit a helper in metadata this instance must not change.
+        self._disable_helpers = not removed
+        if content_dir.is_dir():
+            helpers = self._run(["git", "config", "--get-all", "credential.helper"])
+            git_dir = content_dir / ".git"
+            owned_helper = git_dir / _LEGACY_HELPER
+            for value in helpers.stdout.splitlines():
+                if Path(value).name != _LEGACY_HELPER:
+                    continue
+                if (not git_dir.is_dir() or git_dir.is_symlink() or owned_helper.is_symlink()
+                        or value not in (str(owned_helper), str(owned_helper.absolute()))):
+                    self._disable_helpers = True
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -260,46 +356,76 @@ class GitBackend:
             capture_output=True,
             text=True,
             check=check,
+            env=_git_env(),
             **kwargs,
         )
 
-    def _configure_credentials(self, token: str) -> None:
-        """Configure a git credential helper to inject *token* for HTTPS pulls.
+    @staticmethod
+    def remove_legacy_credentials(content_dir: Path) -> bool:
+        """Remove our old plaintext helper from an owned checkout, if present.
 
-        Writes a small shell script into the repository's .git directory so
-        the token is not embedded on the git config command line (which would
-        be visible in process listings).
-
-        Security note: The token is stored in plaintext in the .git directory.
-        Ensure the repository directory has appropriate filesystem permissions.
+        A gitfile or symlink points at metadata owned by another checkout.
+        Leave that metadata alone. On a read-only volume callers can still
+        serve content, and suppress inherited helpers on network operations.
         """
-        result = self._run(["git", "rev-parse", "--git-dir"])
-        if result.returncode != 0:
-            logger.warning("Cannot configure git credentials: not a git repository")
-            return
+        git_dir = content_dir / ".git"
+        helper = git_dir / _LEGACY_HELPER
+        if git_dir.is_symlink() or not git_dir.is_dir() or helper.is_symlink():
+            return True
+        try:
+            if not helper.is_file():
+                return True
+            # Distinguish the script we generated from a user-managed helper
+            # at the same path, without executing or logging any of it.
+            prefix = "#!/bin/sh\necho username=x-access-token\necho password="
+            with helper.open(encoding="utf-8") as stream:
+                script = stream.read(64 * 1024)
+                if not script.startswith(prefix) or stream.read(1):
+                    return True
+            try:
+                words = shlex.split(script[len(prefix):])
+            except ValueError:
+                return True
+            if len(words) != 1 or script != prefix + shlex.quote(words[0]) + "\n":
+                return True
 
-        git_dir_raw = result.stdout.strip()
-        git_dir = (
-            Path(git_dir_raw)
-            if Path(git_dir_raw).is_absolute()
-            else self.content_dir / git_dir_raw
-        )
+            if (git_dir / "config").is_symlink():
+                return False
 
-        helper_path = git_dir / "stash-credential-helper.sh"
-        # shlex.quote ensures the token value is safely escaped for the shell
-        safe_token = shlex.quote(token)
-        helper_path.write_text(
-            f"#!/bin/sh\necho username=x-access-token\necho password={safe_token}\n"
-        )
-        helper_path.chmod(0o700)
+            # Only remove exact local values used by this helper. Other
+            # helpers (and the user's global Git configuration) are preserved.
+            for path in {str(helper), str(helper.absolute())}:
+                result = subprocess.run(
+                    ["git", "config", "--local", "--fixed-value", "--unset-all",
+                     "credential.helper", path],
+                    cwd=content_dir, env=_git_env(), capture_output=True,
+                )
+                if result.returncode not in (0, 5):  # 5: value is absent
+                    logger.warning("Could not remove the legacy Git helper configuration")
+                    return False
+            helper.unlink(missing_ok=True)
+            return True
+        except (OSError, UnicodeError):
+            logger.warning("Could not inspect or remove the legacy Git helper")
+            return False
 
-        subprocess.run(
-            ["git", "config", "credential.helper", str(helper_path)],
-            cwd=self.content_dir,
-            check=True,
-            capture_output=True,
+    def _run_remote(self, args: list[str], remote: str, *, push: bool = False):
+        if remote.lower().startswith(("http://", "https://")):
+            url = remote
+        else:
+            cmd = ["git", "remote", "get-url"]
+            if push:
+                cmd.append("--push")
+            result = self._run([*cmd, "--", remote])
+            url = result.stdout.strip() if result.returncode == 0 else ""
+        _check_remote_url(url)
+        token = self._sync_token
+        if self._credential_url and url.rstrip("/") != self._credential_url.rstrip("/"):
+            token = None
+        return _network_git(
+            args, cwd=self.content_dir, url=url, token=token,
+            disable_helpers=self._disable_helpers,
         )
-        logger.debug("Git credential helper configured at %s", helper_path)
 
     # ------------------------------------------------------------------
     # Public API
@@ -582,7 +708,7 @@ class GitBackend:
         Raises:
             RuntimeError: If the push fails.
         """
-        result = self._run(["git", "push", remote, branch])
+        result = self._run_remote(["push", remote, branch], remote, push=True)
         if result.returncode != 0:
             raise RuntimeError(f"git push failed: {result.stderr.strip()}")
         logger.info("Pushed %s to %s/%s.", branch, remote, branch)
@@ -598,10 +724,8 @@ class GitBackend:
     ) -> "GitBackend":
         """Clone a remote repository into *target_dir*.
 
-        If *token* is provided it is injected into the HTTPS URL for
-        authentication.  After the clone succeeds the token is removed from
-        the remote URL and re-applied via the credential-helper script so it
-        is not stored in plain text inside ``.git/config``.
+        A token is supplied only to the matching HTTPS remote for the
+        duration of the operation. The stored origin URL has no credentials.
 
         Args:
             url: HTTPS URL of the repository to clone.
@@ -616,58 +740,20 @@ class GitBackend:
         Raises:
             RuntimeError: If the clone fails (with an actionable message).
         """
-        # Inject token into the URL only for the clone operation
-        if token:
-            if url.startswith("https://"):
-                clone_url = "https://x-access-token:" + token + "@" + url[len("https://"):]
-            else:
-                clone_url = url
-        else:
-            clone_url = url
-
+        _check_remote_url(url)
         target_dir.parent.mkdir(parents=True, exist_ok=True)
 
-        clone_args = ["git", "clone", "--branch", branch]
+        clone_args = ["clone", "--branch", branch]
         if recursive:
             clone_args.append("--recurse-submodules")
-        clone_args.extend([clone_url, str(target_dir)])
-
-        result = subprocess.run(clone_args, capture_output=True, text=True)
+        clone_args.extend(["--", url, str(target_dir)])
+        result = _network_git(clone_args, cwd=Path.cwd(), url=url, token=token)
 
         if result.returncode != 0:
-            stderr = result.stderr or ""
-            if any(
-                phrase in stderr.lower()
-                for phrase in [
-                    "authentication",
-                    "permission denied",
-                    "could not read username",
-                    "403",
-                    "401",
-                    "invalid credentials",
-                ]
-            ):
-                raise RuntimeError(
-                    f"Git clone authentication failure: {stderr.strip()}. "
-                    "Check your STASH_GIT_CLONE_TOKEN."
-                )
-            raise RuntimeError(f"Git clone failed: {stderr.strip()}")
+            raise RuntimeError(_network_error("clone", result.stderr or ""))
 
-        instance = cls(target_dir)
-
-        if token:
-            # Reset the remote URL to the original (without embedded token) …
-            subprocess.run(
-                ["git", "remote", "set-url", "origin", url],
-                cwd=target_dir,
-                check=True,
-                capture_output=True,
-            )
-            # … then configure the credential helper so pulls still work.
-            instance._configure_credentials(token)
-
-        logger.info("Cloned %s (branch=%s) into %s", url, branch, target_dir)
-        return instance
+        logger.info("Cloned repository (branch=%s) into %s", branch, target_dir)
+        return cls(target_dir, sync_token=token, credential_url=url)
 
     def pull(self, remote: str, branch: str, recursive: bool = False) -> PullResult:
         """Pull from *remote*/*branch* and return a :class:`PullResult`.
@@ -692,32 +778,15 @@ class GitBackend:
             else None
         )
 
-        pull_args = ["git", "pull", remote, branch]
+        pull_args = ["pull", remote, branch]
         if recursive:
             pull_args.append("--recurse-submodules")
 
-        result = self._run(pull_args)
+        result = self._run_remote(pull_args, remote)
         if result.returncode != 0:
-            stderr = result.stderr or ""
-            if any(
-                phrase in stderr.lower()
-                for phrase in [
-                    "authentication",
-                    "permission denied",
-                    "could not read username",
-                    "403",
-                    "401",
-                    "invalid credentials",
-                ]
-            ):
-                logger.warning(
-                    "Git pull authentication failure: %s. "
-                    "Set STASH_GIT_SYNC_TOKEN for HTTPS authentication.",
-                    stderr.strip(),
-                )
-            else:
-                logger.warning("Git pull failed: %s", stderr.strip())
-            return PullResult(success=False, message=stderr.strip())
+            error = _network_error("pull", result.stderr or "")
+            logger.warning("%s", error)
+            return PullResult(success=False, message=error)
 
         # Determine which files changed
         head_after_result = self._run(["git", "rev-parse", "HEAD"])

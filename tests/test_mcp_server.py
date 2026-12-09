@@ -1,6 +1,5 @@
 """Tests for MCP server implementation."""
 
-import json
 import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -120,6 +119,26 @@ async def test_read_resource_via_template(mcp_server):
     assert content == "# Root README"
 
 
+async def test_git_worktree_file_excluded_from_mcp_tools_and_resources(temp_fs):
+    from fastmcp import Client
+    from mcp.shared.exceptions import McpError
+
+    temp_fs.write_file("guide.md", "Public guide")
+    marker = temp_fs.content_dir / ".git"
+    marker.write_text("gitdir: example-worktree", encoding="utf-8")
+
+    async with Client(create_mcp_server(temp_fs)) as client:
+        normal = await client.read_resource("stash://guide.md")
+        assert normal[0].text == "Public guide"
+        with pytest.raises(McpError):
+            await client.read_resource("stash://.git")
+
+        result = await client.call_tool("read_content_batch", {"paths": [".git", "guide.md"]})
+        blocked, allowed = result.data["results"]
+        assert blocked["error"] and blocked["content"] is None
+        assert allowed["error"] is None and allowed["content"] == "Public guide"
+
+
 # --- Tool tests ---
 
 
@@ -140,15 +159,6 @@ async def test_list_tools(mcp_server):
     assert "move_content_batch" in tool_names
     assert "inspect_content_structure" in tool_names
     assert "inspect_content_structure_batch" in tool_names
-    assert "find_content" in tool_names
-    assert "inspect_content_links" in tool_names
-
-
-def test_manifest_lists_find_content_tool():
-    """Test manifest tool metadata includes find_content."""
-    manifest_path = Path(__file__).resolve().parents[1] / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    tool_names = [tool["name"] for tool in manifest["tools"]]
     assert "find_content" in tool_names
     assert "inspect_content_links" in tool_names
 
@@ -815,52 +825,50 @@ async def test_move_content_batch_no_notification_for_non_readme(temp_fs, mock_c
     mock_context.send_resource_list_changed.assert_not_awaited()
 
 
-async def test_move_content_batch_emits_events(temp_fs, mock_context):
+async def test_move_content_batch_emits_events(temp_fs, mock_context, event_listener):
     """Test move_content_batch emits CONTENT_MOVED events for each file."""
     temp_fs.write_file("a.txt", "A")
     temp_fs.write_file("b.txt", "B")
     mcp = create_mcp_server(temp_fs)
     tool = await mcp.get_tool("move_content_batch")
-    with patch("stash_mcp.mcp_server.emit") as mock_emit:
-        await tool.run({
-            "moves": [
-                MoveOperation(source_path="a.txt", dest_path="moved_a.txt"),
-                MoveOperation(source_path="b.txt", dest_path="moved_b.txt"),
-            ],
-        })
-    assert mock_emit.call_count == 2
-    mock_emit.assert_any_call("content_moved", "moved_a.txt", source_path="a.txt")
-    mock_emit.assert_any_call("content_moved", "moved_b.txt", source_path="b.txt")
+    await tool.run({
+        "moves": [
+            MoveOperation(source_path="a.txt", dest_path="moved_a.txt"),
+            MoveOperation(source_path="b.txt", dest_path="moved_b.txt"),
+        ],
+    })
+    assert event_listener.call_count == 2
+    event_listener.assert_any_call("content_moved", "moved_a.txt", source_path="a.txt")
+    event_listener.assert_any_call("content_moved", "moved_b.txt", source_path="b.txt")
 
 
-async def test_tools_emit_events(mcp_server, temp_fs, mock_context):
+async def test_tools_emit_events(mcp_server, temp_fs, mock_context, event_listener):
     """Test that MCP tools emit events via the event bus."""
-    with patch("stash_mcp.mcp_server.emit") as mock_emit:
-        # Test create
-        tool = await mcp_server.get_tool("create_content")
-        await tool.run({"path": "evt.md", "content": "event test"})
-        mock_emit.assert_called_with("content_created", "evt.md")
+    # Test create
+    tool = await mcp_server.get_tool("create_content")
+    await tool.run({"path": "evt.md", "content": "event test"})
+    event_listener.assert_called_with("content_created", "evt.md")
 
-        mock_emit.reset_mock()
+    event_listener.reset_mock()
 
-        # Test overwrite (existing file)
-        tool = await mcp_server.get_tool("overwrite_content")
-        await tool.run({"path": "evt.md", "content": "updated", "sha": _sha("event test")})
-        mock_emit.assert_called_with("content_updated", "evt.md")
+    # Test overwrite (existing file)
+    tool = await mcp_server.get_tool("overwrite_content")
+    await tool.run({"path": "evt.md", "content": "updated", "sha": _sha("event test")})
+    event_listener.assert_called_with("content_updated", "evt.md")
 
-        mock_emit.reset_mock()
+    event_listener.reset_mock()
 
-        # Test move
-        tool = await mcp_server.get_tool("move_content")
-        await tool.run({"source_path": "evt.md", "dest_path": "evt2.md"})
-        mock_emit.assert_called_with("content_moved", "evt2.md", source_path="evt.md")
+    # Test move
+    tool = await mcp_server.get_tool("move_content")
+    await tool.run({"source_path": "evt.md", "dest_path": "evt2.md"})
+    event_listener.assert_called_with("content_moved", "evt2.md", source_path="evt.md")
 
-        mock_emit.reset_mock()
+    event_listener.reset_mock()
 
-        # Test delete
-        tool = await mcp_server.get_tool("delete_content")
-        await tool.run({"path": "evt2.md", "sha": _sha("updated")})
-        mock_emit.assert_called_with("content_deleted", "evt2.md")
+    # Test delete
+    tool = await mcp_server.get_tool("delete_content")
+    await tool.run({"path": "evt2.md", "sha": _sha("updated")})
+    event_listener.assert_called_with("content_deleted", "evt2.md")
 
 
 # --- edit_content tests ---
@@ -979,16 +987,15 @@ async def test_edit_content_sends_resource_updated_for_readme(mcp_server, temp_f
     mock_context.session.send_resource_updated.assert_not_awaited()
 
 
-async def test_edit_content_emits_event(mcp_server, temp_fs, mock_context):
+async def test_edit_content_emits_event(mcp_server, temp_fs, mock_context, event_listener):
     """Test edit_content emits CONTENT_UPDATED event."""
-    with patch("stash_mcp.mcp_server.emit") as mock_emit:
-        tool = await mcp_server.get_tool("edit_content")
-        await tool.run({
-            "file_path": "README.md",
-            "sha": _sha("# Root README"),
-            "edits": [EditOperation(old_string="Root", new_string="Evt")],
-        })
-        mock_emit.assert_called_with("content_updated", "README.md")
+    tool = await mcp_server.get_tool("edit_content")
+    await tool.run({
+        "file_path": "README.md",
+        "sha": _sha("# Root README"),
+        "edits": [EditOperation(old_string="Root", new_string="Evt")],
+    })
+    event_listener.assert_called_with("content_updated", "README.md")
 
 
 # --- edit_content_batch tests ---

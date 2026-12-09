@@ -11,6 +11,7 @@ import logging
 import math
 import pickle
 import re
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from .embedders import (
     is_onnx_model,
     onnx_model_name,
 )
+from .filesystem import FileSystem
 from .search_probes import QUESTION_PROBES, TEXT_PROBES
 
 logger = logging.getLogger(__name__)
@@ -61,19 +63,10 @@ def _median(ordered: list[float]) -> float:
 
 
 def _normalize_path(path: str) -> str:
-    """Normalize a file path for consistent matching.
+    """Use the host filesystem's separators for a content-relative index key."""
+    path = path.strip("/")
+    return Path(path).as_posix().strip("/") if path else ""
 
-    Strips leading/trailing slashes and normalizes backslashes to forward slashes.
-    This ensures paths from different sources (MCP tools, REST API, UI, filesystem)
-    match correctly in the vector store.
-
-    Args:
-        path: The raw file path string.
-
-    Returns:
-        Normalized path string.
-    """
-    return path.replace("\\", "/").strip("/")
 
 
 @dataclass
@@ -225,13 +218,17 @@ class VectorStore:
         Returns:
             Count of vectors removed.
         """
-        if not self._metadata:
+        return self.remove_by_files({file_path})
+
+    def remove_by_files(self, file_paths: set[str]) -> int:
+        """Remove chunks for all the given paths in one pass."""
+        if not file_paths or not self._metadata:
             return 0
 
-        normalized = _normalize_path(file_path)
+        keys = {_normalize_path(path) for path in file_paths}
         keep_indices = [
             i for i, m in enumerate(self._metadata)
-            if _normalize_path(m.get("file_path", "")) != normalized
+            if _normalize_path(m.get("file_path", "")) not in keys
         ]
         removed = len(self._metadata) - len(keep_indices)
 
@@ -1268,7 +1265,7 @@ class SearchEngine:
         self.anthropic_api_key = anthropic_api_key
         self._embed_fn = embed_fn
         self._embedder = None
-        self._filesystem = filesystem
+        self._filesystem = filesystem if filesystem is not None else FileSystem(content_dir)
         self._git_backend = git_backend
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
@@ -1375,9 +1372,14 @@ class SearchEngine:
             self.bm25_store.rebuild(self.store._metadata)
             self.bm25_store.save()
 
-        self._ready = self.store.count > 0
+        # Persisted chunks may belong to deleted, newly hidden or replaced files.
+        # Startup reconciles them before either transport can return results.
+        self._ready = False
         self._indexing = False
         self._lock = asyncio.Lock()
+        # A candidate whose file identity and indexed digest still match
+        # only needs a stat on subsequent queries.
+        self._verified_files: dict[str, tuple[str, int, int, int, int, int]] = {}
         # Noise-floor state: probe embeddings depend only on the model, the
         # floor itself on the corpus (see noise_floor). A configured floor
         # replaces the measured one for that kind of input.
@@ -1573,11 +1575,11 @@ class SearchEngine:
             return None
 
     async def build_index(self, file_paths: list[str]) -> int:
-        """Build or rebuild the index for the given files.
+        """Reconcile the index against a complete list of discovered files.
 
-        Only re-embeds files whose content has changed (hash-detected).
-        Yields to the event loop between files and batches persistence
-        every 10 files to avoid blocking.
+        Retain matching chunks and evict entries missing from discovery.
+        Reads, embedding and writes yield to the event loop while the index
+        lock queues incremental changes behind the reconciliation.
 
         Args:
             file_paths: List of relative file paths to index.
@@ -1585,84 +1587,79 @@ class SearchEngine:
         Returns:
             Total number of chunks indexed.
         """
+        async with self._lock:
+            return await self._build_index_locked(file_paths)
+
+    async def _build_index_locked(self, file_paths: list[str], *, force: bool = False) -> int:
         self._indexing = True
-        total_chunks = 0
-        files_since_save = 0
-        _SAVE_BATCH_SIZE = 10
-
+        self._ready = False
         try:
-            for rel_path in file_paths:
-                normalized = _normalize_path(rel_path)
-                full_path = self.content_dir / normalized
-                if not full_path.is_file():
+            # A saved index may have rows for files missing from discovery.
+            # Remove those from both stores, including rows missing a hash.
+            listed = {_normalize_path(path) for path in file_paths}
+            counts = Counter(m["file_path"] for m in self.store._metadata)
+            # A prior interrupted save can leave the vector file and the
+            # metadata sidecar at different revisions.
+            mismatched = {
+                m["file_path"] for m in self.store._metadata
+                if m.get("content_hash") != self.meta.file_hashes.get(m["file_path"])
+            }
+            cached = set(counts) | set(self.meta.file_hashes) | set(self.meta.chunk_counts)
+            self._remove_files_locked(cached - listed)
+
+            total = 0
+            changed_since_save = 0
+            for path in file_paths:
+                # Read the lexical path through the same confined reader used
+                # for edits. A file may have disappeared since enumeration.
+                key = _normalize_path(path)
+                content = await asyncio.to_thread(
+                    self._filesystem.try_read_text, path, discoverable_only=True
+                )
+                if content is None or "\x00" in content:
+                    self._remove_files_locked({key})
                     continue
 
-                try:
-                    content = await asyncio.to_thread(
-                        full_path.read_text, encoding="utf-8"
-                    )
-                except Exception as e:
-                    logger.warning(f"Could not read {normalized}: {e}")
+                count = self.meta.chunk_counts.get(key, 0)
+                if (
+                    not force
+                    and key not in mismatched
+                    and count > 0
+                    and counts[key] == count
+                    and self.meta.file_hashes.get(key) == _content_hash(content)
+                ):
+                    total += count
                     continue
 
-                content_h = _content_hash(content)
+                total += await self._index_file_locked(key, content)
+                changed_since_save += 1
+                if changed_since_save == 10:
+                    await self._save_locked()
+                    changed_since_save = 0
 
-                # Skip if unchanged
-                if self.meta.file_hashes.get(normalized) == content_h:
-                    total_chunks += self.meta.chunk_counts.get(normalized, 0)
-                    continue
-
-                async with self._lock:
-                    chunks_added = await self._index_file_locked(
-                        normalized, content=content
-                    )
-                total_chunks += chunks_added
-                files_since_save += 1
-
-                # Batch persistence
-                if files_since_save >= _SAVE_BATCH_SIZE:
-                    await self.store.save_async()
-                    await self.meta.save_async(self.index_dir / "index_meta.json")
-                    await self._rebuild_bm25_if_dirty()
-                    files_since_save = 0
-
-                # Yield to the event loop between files
-                await asyncio.sleep(0)
-
-            # Final save
             self.meta.embedder_model = self.embedder_model
             self.meta.embedder_fingerprint = self.embedder_fingerprint
-            await self.store.save_async()
-            await self.meta.save_async(self.index_dir / "index_meta.json")
-            await self._rebuild_bm25_if_dirty()
+            await self._save_locked()
             self._ready = True
-            return total_chunks
+            return total
         finally:
             self._indexing = False
 
-    async def _rebuild_bm25_if_dirty(self) -> None:
-        """Rebuild and persist the BM25 index from current metadata if dirty.
-
-        No-op unless hybrid retrieval is enabled — the BM25 store may
-        still mark itself dirty (e.g. during indexing), but we avoid the
-        rebuild cost when nothing will query it.
-
-        Holds ``self._lock`` for the whole rebuild + save: serializing
-        against concurrent ``search()`` (which also takes the lock) and
-        against other mutators ensures BM25 is never observed in a
-        partially-swapped state. The metadata list is snapshotted to a
-        local before being passed to the worker thread so the worker
-        doesn't iterate the live ``_metadata`` reference.
-        """
-        if not self.hybrid_enabled or not self.bm25_store.dirty:
-            return
-        async with self._lock:
-            # Re-check dirty: another waiter may have already rebuilt.
-            if not self.bm25_store.dirty:
-                return
-            snapshot = list(self.store._metadata)
-            await asyncio.to_thread(self.bm25_store.rebuild, snapshot)
+    async def _save_locked(self) -> None:
+        """Persist one consistent state while all index mutations are serialized."""
+        await self.store.save_async()
+        await self.meta.save_async(self.index_dir / "index_meta.json")
+        if self.hybrid_enabled and self.bm25_store.dirty:
+            await asyncio.to_thread(self.bm25_store.rebuild, self.store._metadata)
             await self.bm25_store.save_async()
+
+    def _remove_files_locked(self, keys: set[str]) -> None:
+        if self.store.remove_by_files(keys):
+            self.bm25_store.mark_dirty()
+        for key in keys:
+            self._verified_files.pop(key, None)
+            self.meta.file_hashes.pop(key, None)
+            self.meta.chunk_counts.pop(key, None)
 
     async def _fit_windows_to_context(
         self,
@@ -1745,39 +1742,9 @@ class SearchEngine:
         )
         return [f"{crumb}\n\n{chunk}" for crumb, (_, chunk) in zip(crumbs, windows)]
 
-    async def _index_file_locked(
-        self, relative_path: str, *, content: str | None = None
-    ) -> int:
-        """Index or re-index a single file (no persistence, no lock acquisition).
-
-        Must be called while holding ``self._lock``. Used by ``build_index()``
-        which manages its own lock and batched saves.
-
-        Args:
-            relative_path: Relative path to the file.
-            content: Optional file content (read from disk if not provided).
-
-        Returns:
-            Number of chunks indexed.
-        """
-        # Remove old chunks for this file
-        normalized_path = _normalize_path(relative_path)
-        removed = self.store.remove_by_file(normalized_path)
-        if removed:
-            self.bm25_store.mark_dirty()
-
-        if content is None:
-            full_path = self.content_dir / normalized_path
-            if not full_path.is_file():
-                return 0
-            try:
-                content = await asyncio.to_thread(
-                    full_path.read_text, encoding="utf-8"
-                )
-            except Exception as e:
-                logger.warning(f"Could not read {normalized_path}: {e}")
-                return 0
-
+    async def _index_file_locked(self, normalized_path: str, content: str) -> int:
+        """Index text read or validated by the caller while holding the index lock."""
+        self._remove_files_locked({normalized_path})
         windows = _chunk_text_sliding_window_with_offsets(
             content, self.chunk_size, self.chunk_overlap
         )
@@ -1850,54 +1817,129 @@ class SearchEngine:
             Number of chunks indexed.
         """
         async with self._lock:
-            chunks = await self._index_file_locked(relative_path, content=content)
-        await self.store.save_async()
-        await self.meta.save_async(self.index_dir / "index_meta.json")
-        await self._rebuild_bm25_if_dirty()
-        return chunks
+            chunks = await self._refresh_file_locked(relative_path, content)
+            await self._save_locked()
+            return chunks
+
+    async def _refresh_file_locked(self, path: str, content: str | None = None) -> int:
+        key = _normalize_path(path)
+        current = await asyncio.to_thread(
+            self._filesystem.try_read_text, path, discoverable_only=True
+        )
+        if current is None or "\x00" in current:
+            self._remove_files_locked({key})
+            return 0
+        return await self._index_file_locked(key, current if content is None else content)
 
     async def remove_file(self, relative_path: str) -> None:
-        """Remove a file from the index.
-
-        Args:
-            relative_path: Relative path to the file.
-        """
-        normalized_path = _normalize_path(relative_path)
+        """Remove a file and its persisted hash from the index."""
         async with self._lock:
-            removed = self.store.remove_by_file(normalized_path)
-            if removed:
-                self.bm25_store.mark_dirty()
-            self.meta.file_hashes.pop(normalized_path, None)
-            self.meta.chunk_counts.pop(normalized_path, None)
-        await self.store.save_async()
-        await self.meta.save_async(self.index_dir / "index_meta.json")
-        await self._rebuild_bm25_if_dirty()
-        if removed:
-            logger.info(f"Removed {removed} chunks for {normalized_path}")
+            self._remove_files_locked({_normalize_path(relative_path)})
+            await self._save_locked()
 
     async def move_file_index(self, old_path: str, new_path: str) -> None:
-        """Atomically remove old path and index new path under a single lock acquisition.
-
-        This prevents race conditions where two independent tasks for remove and
-        index could interleave with other operations.
-
-        Args:
-            old_path: Relative path of the file at its old location.
-            new_path: Relative path of the file at its new location.
-        """
-        old_normalized = _normalize_path(old_path)
+        """Evict the old path and evaluate the new path under its current visibility rules."""
         async with self._lock:
-            removed = self.store.remove_by_file(old_normalized)
-            if removed:
-                self.bm25_store.mark_dirty()
-            self.meta.file_hashes.pop(old_normalized, None)
-            self.meta.chunk_counts.pop(old_normalized, None)
-            if removed:
-                logger.info(f"Removed {removed} chunks for moved file {old_normalized}")
-            await self._index_file_locked(new_path)
-        await self.store.save_async()
-        await self.meta.save_async(self.index_dir / "index_meta.json")
-        await self._rebuild_bm25_if_dirty()
+            self._remove_files_locked({_normalize_path(old_path)})
+            await self._refresh_file_locked(new_path)
+            await self._save_locked()
+
+    def _stale_paths(self, hashes: dict[str, str]) -> set[str]:
+        """Find cached documents whose current visibility or content has changed."""
+        stale = set()
+        for path, digest in hashes.items():
+            resolved = self._filesystem._discoverable_file_path(path)
+            if resolved is None:
+                stale.add(path)
+                continue
+            try:
+                st = resolved.stat()
+            except OSError:
+                stale.add(path)
+                continue
+            version = (digest, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if self._verified_files.get(path) != version:
+                text = self._filesystem.try_read_text(path, discoverable_only=True)
+                if text is None or _content_hash(text) != digest:
+                    stale.add(path)
+                    continue
+                self._verified_files[path] = version
+        return stale
+
+    async def _evict_stale_locked(self, hashes: dict[str, str]) -> bool:
+        """Recheck each distinct cached candidate before its text can be used."""
+        invalid = await asyncio.to_thread(self._stale_paths, hashes)
+        if not invalid:
+            return False
+        self._remove_files_locked(invalid)
+        await self._save_locked()
+        return True
+
+    def _retrieve_candidates(
+        self, query: str, query_embedding: list[float], fetch_n: int
+    ) -> list[dict]:
+        if (
+            self.hybrid_enabled
+            and self.bm25_store.count > 0
+            and not self.bm25_store.dirty
+        ):
+            # Hybrid: run both retrievers, fuse via RRF, then MMR
+            # over the fused candidate set. We skip BM25 (and fall
+            # back to dense-only below) when the BM25 index is
+            # dirty — fusing fresh dense results with a stale
+            # sparse index would produce inconsistent rankings.
+            dense = self.store.search(query_embedding, top_n=fetch_n)
+            sparse = self.bm25_store.search(
+                query, top_n=self.bm25_candidate_pool
+            )
+            fused = _rrf_fuse(dense, sparse, k=self.rrf_k)
+            # Hydrate sparse-only entries (which lack content/context)
+            # by looking up the full metadata from the vector store.
+            # VectorStore.metadata_index is cached across queries and
+            # only rebuilt on mutations, so the lookup is O(1) per
+            # candidate without paying O(N) on every search.
+            meta_lookup = self.store.metadata_index
+            hydrated: list[dict] = []
+            for r in fused:
+                if r.get("content"):
+                    hydrated.append(r)
+                    continue
+                key = (
+                    r.get("file_path", ""),
+                    int(r.get("chunk_index", 0)),
+                )
+                meta = meta_lookup.get(key)
+                if meta is None:
+                    continue
+                merged = dict(meta)
+                merged["score"] = r.get("score", 0.0)
+                hydrated.append(merged)
+            if self.mmr_enabled:
+                # Rank on the fused score, not cosine: otherwise MMR
+                # re-sorts by the dense signal alone and BM25 can only
+                # widen the pool, never change the order.
+                raw_results = self.store.mmr_rerank(
+                    query_embedding,
+                    hydrated,
+                    top_n=fetch_n,
+                    mmr_lambda=self.mmr_lambda,
+                    max_per_file=self.max_per_file,
+                    relevance=[r.get("score", 0.0) for r in hydrated],
+                )
+            else:
+                raw_results = hydrated[:fetch_n]
+        elif self.mmr_enabled:
+            raw_results = self.store.search_mmr(
+                query_embedding,
+                top_n=fetch_n,
+                candidate_pool=fetch_n,
+                mmr_lambda=self.mmr_lambda,
+                max_per_file=self.max_per_file,
+            )
+        else:
+            raw_results = self.store.search(query_embedding, top_n=fetch_n)
+
+        return raw_results
 
     async def search(
         self,
@@ -1936,66 +1978,13 @@ class SearchEngine:
         fetch_n = candidate_pool * 3 if file_types else candidate_pool
 
         async with self._lock:
-            if (
-                self.hybrid_enabled
-                and self.bm25_store.count > 0
-                and not self.bm25_store.dirty
-            ):
-                # Hybrid: run both retrievers, fuse via RRF, then MMR
-                # over the fused candidate set. We skip BM25 (and fall
-                # back to dense-only below) when the BM25 index is
-                # dirty — fusing fresh dense results with a stale
-                # sparse index would produce inconsistent rankings.
-                dense = self.store.search(query_embedding, top_n=fetch_n)
-                sparse = self.bm25_store.search(
-                    query, top_n=self.bm25_candidate_pool
-                )
-                fused = _rrf_fuse(dense, sparse, k=self.rrf_k)
-                # Hydrate sparse-only entries (which lack content/context)
-                # by looking up the full metadata from the vector store.
-                # VectorStore.metadata_index is cached across queries and
-                # only rebuilt on mutations, so the lookup is O(1) per
-                # candidate without paying O(N) on every search.
-                meta_lookup = self.store.metadata_index
-                hydrated: list[dict] = []
-                for r in fused:
-                    if r.get("content"):
-                        hydrated.append(r)
-                        continue
-                    key = (
-                        r.get("file_path", ""),
-                        int(r.get("chunk_index", 0)),
-                    )
-                    meta = meta_lookup.get(key)
-                    if meta is None:
-                        continue
-                    merged = dict(meta)
-                    merged["score"] = r.get("score", 0.0)
-                    hydrated.append(merged)
-                if self.mmr_enabled:
-                    # Rank on the fused score, not cosine: otherwise MMR
-                    # re-sorts by the dense signal alone and BM25 can only
-                    # widen the pool, never change the order.
-                    raw_results = self.store.mmr_rerank(
-                        query_embedding,
-                        hydrated,
-                        top_n=fetch_n,
-                        mmr_lambda=self.mmr_lambda,
-                        max_per_file=self.max_per_file,
-                        relevance=[r.get("score", 0.0) for r in hydrated],
-                    )
-                else:
-                    raw_results = hydrated[:fetch_n]
-            elif self.mmr_enabled:
-                raw_results = self.store.search_mmr(
-                    query_embedding,
-                    top_n=fetch_n,
-                    candidate_pool=fetch_n,
-                    mmr_lambda=self.mmr_lambda,
-                    max_per_file=self.max_per_file,
-                )
-            else:
-                raw_results = self.store.search(query_embedding, top_n=fetch_n)
+            if not self._ready:
+                return []
+            while True:
+                raw_results = self._retrieve_candidates(query, query_embedding, fetch_n)
+                hashes = {r["file_path"]: r["content_hash"] for r in raw_results}
+                if not await self._evict_stale_locked(hashes):
+                    break
 
             # ``score`` is whatever this path ranked on — normalised fusion,
             # later a cross-encoder logit or a recency blend — and none of
@@ -2122,6 +2111,13 @@ class SearchEngine:
                 if blame_lines:
                     await self._enrich_with_blame(result, blame_lines)
 
+        # Reranking or blame may have yielded while a candidate moved or
+        # disappeared. Recheck the returned paths before publishing snippets.
+        if results and (self.rerank_enabled or self._git_backend is not None):
+            returned = {result.file_path: hashes[result.file_path] for result in results}
+            async with self._lock:
+                invalid = await asyncio.to_thread(self._stale_paths, returned)
+            results = [result for result in results if result.file_path not in invalid]
         return results
 
     async def noise_floor(self, kind: str = "question") -> float | None:
@@ -2162,7 +2158,7 @@ class SearchEngine:
             )
         if kind in self._noise_floor_overrides:
             return self._noise_floor_overrides[kind]
-        if self.store.count == 0:
+        if not self._ready or self.store.count == 0:
             return None
 
         embeddings = self._probe_embeddings.get(kind)
@@ -2182,6 +2178,10 @@ class SearchEngine:
             cached = self._noise_floors.get(kind)
             if cached is not None and cached[0] == generation:
                 return cached[1]
+            # Calibrate on the visible corpus. Only a generation change pays
+            # for a full check; a warm search checks its shortlist alone.
+            await self._evict_stale_locked(self.meta.file_hashes)
+            generation = self.store.generation
             tops = sorted(self.store.best_similarities(embeddings))
         if not tops:
             return None
@@ -2318,10 +2318,11 @@ class SearchEngine:
         # Find the chunk in the file to determine its line range
         relevant = blame_lines  # default: all lines
         try:
-            full_path = self.content_dir / result.file_path
             file_content = await asyncio.to_thread(
-                full_path.read_text, encoding="utf-8"
+                self._filesystem.try_read_text, result.file_path, discoverable_only=True
             )
+            if file_content is None:
+                return
             chunk_start = file_content.find(result.content)
             if chunk_start != -1:
                 chunk_end = chunk_start + len(result.content)
@@ -2347,32 +2348,10 @@ class SearchEngine:
         result.commit_message = most_recent.summary
 
     async def reindex(self) -> int:
-        """Full reindex of all content files.
-
-        Uses the FileSystem instance (if provided) to respect
-        STASH_CONTENT_PATHS filtering, otherwise falls back to
-        discovering all files under content_dir.
-
-        Returns:
-            Total number of chunks indexed.
-        """
+        """Re-embed every file currently discoverable in the content store."""
         async with self._lock:
-            self.store.clear()
-            self.meta = IndexMeta()
-
-        file_paths = []
-        if self._filesystem is not None:
-            file_paths = self._filesystem.list_all_files()
-        elif self.content_dir.exists():
-            for item in self.content_dir.rglob("*"):
-                if not item.is_file():
-                    continue
-                rel = item.relative_to(self.content_dir)
-                if any(part.startswith(".") for part in rel.parts):
-                    continue
-                file_paths.append(str(rel))
-
-        return await self.build_index(sorted(file_paths))
+            file_paths = await asyncio.to_thread(self._filesystem.list_all_files)
+            return await self._build_index_locked(file_paths, force=True)
 
     @property
     def ready(self) -> bool:

@@ -280,8 +280,11 @@ class TransactionManager:
     def read_file(self, path: str) -> str:
         return self.fs.read_file(path)
 
-    def try_read_text(self, path: str) -> str | None:
-        return self.fs.try_read_text(path)
+    def try_read_text(self, path: str, *, discoverable_only: bool = False) -> str | None:
+        return self.fs.try_read_text(path, discoverable_only=discoverable_only)
+
+    def is_discoverable(self, path: str) -> bool:
+        return self.fs.is_discoverable(path)
 
     def read_bytes(self, path: str) -> bytes:
         return self.fs.read_bytes(path)
